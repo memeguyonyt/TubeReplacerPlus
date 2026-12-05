@@ -25,4 +25,4 @@ Should work on iOS 5-iOS 14., it should work on 1.0.0-v19.xx.x, though some feat
 There are a few ways you can contact me
 - Send in a github issue.
 - Make a post on reddit or smth. I read it sometimes.
-- DM memeguyonyt123 on Discord.
+- DM memeguyonyt123 on Discord, or join the discord server: https://discord.gg/MQz8YT8xr6
