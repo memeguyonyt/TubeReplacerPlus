@@ -1,0 +1,24 @@
+<div align="center">
+<img src="https://github.com/Preloading/TubeReplacer/blob/main/preferences/Resources/icon@full.png" width=20% height=20%>
+<h1>TubeReplacer+</h1>
+
+</div>
+
+###### it's like tuberepair but i replaced the whole backend of the app, instead of the server
+
+## What is this?
+This is a cydia tweak that fixes the google youtube app, versions 1.0.0-v19, in a form where it does not rely on a backend server. This allows for such luxuries as signin.
+
+## Versions
+Should work on iOS 5-iOS 14. , it should work on 1.0.0-v19, though some new features added in those versions may not work. If anything in this category is wrong, leave a github issue or contact me.
+
+## What doesn't work
+- Purchases (bruh)
+- Age Restricted Content*
+- Add Channel button. This is a list of channels, and I have no idea what to put there.
+- Viewing whether or not you actually liked a video. I don't know if this was in this version or not.
+
+## Contact/Support
+There are a few ways you can contact me
+- Send in a github issue.
+- Make a post on reddit or smth. I read it sometimes.

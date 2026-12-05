@@ -1,0 +1,1286 @@
+// playerservice.x
+// TubeReplacer
+//
+// YouTube 2.2.0 no longer plays videos through YTVideo.streams / YTPlayerController.
+// Instead the watch screen asks YTPlayerService for a protobuf YTIPlayerResponse
+// (from a long-dead Apiary backend) and feeds its streamingData into
+// MLStreamManifest -> MLProxy -> MLPlayer.
+//
+// We answer -makePlayerRequestWithVideoID:... ourselves: fetch the player data from
+// InnerTube, then build a real YTIPlayerResponse (playability, video details and
+// playable MP4 formats) so the app's own manifest / proxy / player code runs as-is.
+//
+// The generated protobuf classes have no static accessors (they are @dynamic and
+// resolved at runtime), so everything is driven through selectors by name; the
+// names and types come straight from the 2.2.0 binary's property metadata.
+
+#import <Foundation/Foundation.h>
+#import "common/challengesolver/challengesolver.h"
+#import "common/SABR/TRMuxer.h"
+#import "common/SABR/TRSabrStream.h"
+#import "common/SABR/TRSabrMedia.h"
+@interface TRPOTokenSolver (TRManagerDecl)
+-(void)setupPOTokenGenerationWithAuth:(id)authentication;
+@end
+#import "common/challengesolver/challengesolver-nsig.h"
+#import "common/challengesolver/challengesolver-potokens.h"
+#import <objc/runtime.h>
+#import <objc/message.h>
+#include "appheaders.h"
+#include "Translators/TRRequestBuilder.h"
+#include "Translators/TRJSONUtils.h"
+#include "common/YoutubeClientType.h"
+#include "general.h"
+
+@interface YTPlayerService : YTBaseService
+- (void)makePlayerRequestWithVideoID:(NSString *)videoID responseBlock:(id)responseBlock errorBlock:(id)errorBlock;
+@end
+
+// appheaders.h declares performErrorBlock:error: with a bogus (void) argument type, so
+// call the service's delivery helpers through correctly typed function pointers.
+static void TRDeliverResponse(id service, id block, id response) {
+    ((void (*)(id, SEL, id, id))objc_msgSend)(service, NSSelectorFromString(@"performResponseBlock:response:"), block, response);
+}
+static void TRDeliverError(id service, id block, NSError *error) {
+    ((void (*)(id, SEL, id, id))objc_msgSend)(service, NSSelectorFromString(@"performErrorBlock:error:"), block, error);
+}
+
+// captions.x
+extern void TRCacheCaptionTracks(NSString *videoID, NSArray *tracks);
+extern BOOL TRHasCaptionTracks(NSString *videoID);
+extern NSString *TRCaptionBaseURL(NSString *videoID);
+
+#pragma mark - Protobuf helpers (all by selector name)
+
+static id TRPBBuilder(NSString *messageClass) {
+    Class c = NSClassFromString(messageClass);
+    if (!c) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(c, NSSelectorFromString(@"builder"));
+}
+
+static id TRPBBuild(id builder) {
+    return ((id (*)(id, SEL))objc_msgSend)(builder, NSSelectorFromString(@"build"));
+}
+
+static SEL TRPBSetter(NSString *key) {
+    return NSSelectorFromString([NSString stringWithFormat:@"set%@%@:",
+                                 [[key substringToIndex:1] uppercaseString], [key substringFromIndex:1]]);
+}
+
+static void TRPBSetObject(id b, NSString *key, id value) {
+    if (!b || !value) return;
+    ((void (*)(id, SEL, id))objc_msgSend)(b, TRPBSetter(key), value);
+}
+static void TRPBSetInt(id b, NSString *key, int value) {
+    if (!b) return;
+    ((void (*)(id, SEL, int))objc_msgSend)(b, TRPBSetter(key), value);
+}
+static void TRPBSetInt64(id b, NSString *key, long long value) {
+    if (!b) return;
+    ((void (*)(id, SEL, long long))objc_msgSend)(b, TRPBSetter(key), value);
+}
+static void TRPBSetUInt64(id b, NSString *key, unsigned long long value) {
+    if (!b) return;
+    ((void (*)(id, SEL, unsigned long long))objc_msgSend)(b, TRPBSetter(key), value);
+}
+static void TRPBSetBool(id b, NSString *key, BOOL value) {
+    if (!b) return;
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(b, TRPBSetter(key), value);
+}
+
+// PBArray of message objects (value type 0 == object, taken from +[PBArray arrayWithObject:]).
+static id TRPBObjectArray(NSArray *objects) {
+    Class c = NSClassFromString(@"PBArray");
+    if (!c || ![objects count]) return nil;
+    return ((id (*)(id, SEL, id, int))objc_msgSend)(c, NSSelectorFromString(@"arrayWithArray:valueType:"), objects, 0);
+}
+
+#pragma mark - Choosing streams
+
+static NSDictionary *TRPlayerPrefs(void) {
+    return [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/dev.preloading.tubereplacer.preferences.plist"];
+}
+
+// Plain (non-ciphered) muxed MP4 formats; the app can play these progressively.
+static NSArray *TRMuxedFormats(NSDictionary *json) {
+    NSArray *formats = [TRJSONUtils arrayFromJSON:json keyPath:@"streamingData.formats"];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *f in formats) {
+        if (![f isKindOfClass:[NSDictionary class]]) continue;
+        NSString *url = f[@"url"], *mime = f[@"mimeType"];
+        if (![url length] || ![mime length]) continue;
+        BOOL mp4 = [mime hasPrefix:@"video/mp4"] || [mime hasPrefix:@"video/3gpp"];
+        BOOL muxed = [mime rangeOfString:@"mp4a"].location != NSNotFound || [mime hasPrefix:@"video/3gpp"];
+        BOOL h264 = [mime rangeOfString:@"avc1"].location != NSNotFound || [mime hasPrefix:@"video/3gpp"];
+        if (mp4 && muxed && h264) [out addObject:f];
+    }
+    // itag 18 (360p) first: it is the most widely playable on old devices.
+    [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        BOOL a18 = [[a[@"itag"] description] isEqualToString:@"18"];
+        BOOL b18 = [[b[@"itag"] description] isEqualToString:@"18"];
+        if (a18 != b18) return a18 ? NSOrderedAscending : NSOrderedDescending;
+        return [@([b[@"height"] intValue]) compare:@([a[@"height"] intValue])];
+    }];
+    return out;
+}
+
+static NSString *TRHLSURL(NSDictionary *json) {
+    NSString *u = [TRJSONUtils stringFromJSON:json keyPath:@"streamingData.hlsManifestUrl"];
+    return [u length] ? u : nil;
+}
+
+static BOOL TRPlayable(NSDictionary *json) {
+    NSString *status = [TRJSONUtils stringFromJSON:json keyPath:@"playabilityStatus.status"];
+    return [status isEqualToString:@"OK"] && ([TRMuxedFormats(json) count] || TRHLSURL(json));
+}
+
+static NSArray *TRClientsForPreference(NSString *type) {
+    if ([type isEqualToString:@"android"]) return @[[YoutubeClientType androidClient]];
+    if ([type isEqualToString:@"androidvr"]) return @[[YoutubeClientType androidVrClient]];
+    if ([type isEqualToString:@"visionos"]) return @[[YoutubeClientType visionOSClient]];
+    // Default: clients that hand out plain stream URLs without a PO token / cipher.
+    return @[[YoutubeClientType androidVrClient], [YoutubeClientType iosClient], [YoutubeClientType androidClient]];
+}
+
+static NSOperationQueue *TRPlayerQueue(void) {
+    static NSOperationQueue *q = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = [[NSOperationQueue alloc] init];
+        [q setMaxConcurrentOperationCount:2];
+    });
+    return q;
+}
+
+typedef void (^TRPlayerFetchDone)(NSDictionary *json, NSString *failureReason);
+static void TRFetchPlayerEx(NSString *videoID, NSArray *clients, NSUInteger index, NSString *firstFailure, BOOL signedIn, TRPlayerFetchDone done);
+extern BOOL TRAuthorizeRequestExt(NSMutableURLRequest *req);
+
+
+// Plain 360p links from the android/iOS clients stop working after about a minute of data. Hand the app a
+// 127.0.0.1 link instead: it fetches the real stream in small ranges and swaps in a fresh URL when YouTube says 403.
+static BOOL TRUsesOverride(NSString *type) { return [type isEqualToString:@"tuberepair"] || ([type isEqualToString:@"custom"] && [TRPlayerPrefs()[@"CustomStreamURL"] length]); }
+
+static void TRProxyFormats(NSMutableDictionary *json, NSString *videoID, YoutubeClientType *client, BOOL signedIn) {
+    NSString *ptype = TRPlayerPrefs()[@"StreamType"];
+    NSLog(@"[TubeReplacer] player %@: %@ StreamType=%@ proxy=%@", @"2.0.485", videoID, ptype ?: @"(default)", TRUsesOverride(ptype) ? @"off (custom server)" : @"on");
+    if (TRUsesOverride(ptype)) return;
+    for (NSMutableDictionary *f in TRMuxedFormats(json)) {
+        if (![f isKindOfClass:[NSMutableDictionary class]]) continue;
+        NSString *url = f[@"url"], *itag = [f[@"itag"] description];
+        NSString *ua = client.useragent;
+        NSString *(^refresh)(void) = ^NSString *{
+            __block NSString *fresh = nil;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            TRFetchPlayerEx(videoID, @[client], 0, nil, signedIn, ^(NSDictionary *j, NSString *why) {
+                for (NSDictionary *g in TRMuxedFormats(j)) if ([[g[@"itag"] description] isEqualToString:itag]) { fresh = [g[@"url"] copy]; break; }
+                dispatch_semaphore_signal(sem);
+            });
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC));
+            dispatch_release(sem);
+            return [fresh autorelease];
+        };
+        NSString *local = TRProxyStream(url, ua, [f[@"contentLength"] longLongValue],
+                                        [NSString stringWithFormat:@"%@/itag%@", videoID, itag], refresh);
+        // iOS 6: NSJSONSerialization's immutable dictionaries still pass isKindOfClass:NSMutableDictionary, and writing to them throws
+        if (local) { @try { f[@"url"] = local; } @catch (NSException *e) { NSLog(@"[TubeReplacer] player stream %@ itag %@: formats are read-only, playing directly", videoID, itag); local = nil; } }
+        NSLog(@"[TubeReplacer] player stream %@ itag %@: host=%@ contentLength=%@ -> %@", videoID, itag, [[NSURL URLWithString:url] host], f[@"contentLength"] ?: @"(none)", local ? @"served locally" : @"direct (not proxied)");
+        { // one-byte probe of the real stream so a log shows whether YouTube hands the file out
+            NSMutableURLRequest *pr = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url] cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:10];
+            [pr setValue:@"bytes=0-1" forHTTPHeaderField:@"Range"];
+            if ([ua length]) [pr setValue:ua forHTTPHeaderField:@"User-Agent"];
+            NSHTTPURLResponse *prr = nil; NSError *pe = nil;
+            [NSURLConnection sendSynchronousRequest:pr returningResponse:&prr error:&pe];
+            NSLog(@"[TubeReplacer] player stream %@ itag %@: probe http=%ld err=%@", videoID, itag, (long)[prr statusCode], pe);
+        }
+    }
+    if (![TRMuxedFormats(json) count]) NSLog(@"[TubeReplacer] player stream %@: no muxed formats to proxy", videoID);
+}
+
+static NSMutableURLRequest *TRPlayerRequest(NSString *videoID, YoutubeClientType *client) {
+    NSData *body = [TRRequestBuilder playerBodyWithVideoId:videoID poToken:nil signatureTimestamp:nil client:client];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/player?prettyPrint=false&noauth=1"]
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20.0];
+    [req setHTTPMethod:@"POST"];
+    [req setHTTPBody:body];
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    if ([client.useragent length]) [req setValue:client.useragent forHTTPHeaderField:@"User-Agent"];
+    return req;
+}
+
+// Try each client in turn until one yields a playable response.
+static void TRFetchPlayer(NSString *videoID, NSArray *clients, NSUInteger index, NSString *firstFailure, TRPlayerFetchDone done) {
+    TRFetchPlayerEx(videoID, clients, index, firstFailure, NO, done);
+}
+static void TRFetchPlayerEx(NSString *videoID, NSArray *clients, NSUInteger index, NSString *firstFailure, BOOL signedIn, TRPlayerFetchDone done) {
+    if (index >= [clients count]) {
+        done(nil, firstFailure ?: @"No playable stream was found for this video.");
+        return;
+    }
+    YoutubeClientType *client = clients[index];
+    NSData *body = [TRRequestBuilder playerBodyWithVideoId:videoID poToken:nil signatureTimestamp:nil client:client];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:signedIn ? @"https://www.youtube.com/youtubei/v1/player?prettyPrint=false" : @"https://www.youtube.com/youtubei/v1/player?prettyPrint=false&noauth=1"]
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:20.0];
+    [req setHTTPMethod:@"POST"];
+    [req setHTTPBody:body];
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    if ([client.useragent length]) [req setValue:client.useragent forHTTPHeaderField:@"User-Agent"];
+    // videos that need a signed-in viewer (age / content checks): ask with the account's cookies
+    if (signedIn && !TRAuthorizeRequestExt(req)) { done(nil, firstFailure ?: @"Sign in to watch this video."); return; }
+
+    [NSURLConnection sendAsynchronousRequest:req queue:TRPlayerQueue()
+                           completionHandler:^(NSURLResponse *resp, NSData *data, NSError *err) {
+        NSDictionary *json = nil;
+        if (data) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([parsed isKindOfClass:[NSDictionary class]]) json = parsed;
+        }
+        if (json && TRPlayable(json)) {
+            TRProxyFormats((NSMutableDictionary *)json, videoID, client, signedIn);
+            done(json, nil);
+            return;
+        }
+        NSString *reason = firstFailure;
+        if (!reason && json) {
+            NSString *status = [TRJSONUtils stringFromJSON:json keyPath:@"playabilityStatus.status"];
+            NSString *why = [TRJSONUtils stringFromJSON:json keyPath:@"playabilityStatus.reason"];
+            if ([why length]) reason = why;
+            else if ([status length] && ![status isEqualToString:@"OK"]) reason = [NSString stringWithFormat:@"This video is unavailable (%@).", status];
+        }
+        NSLog(@"[TubeReplacer] player client %lu%@ failed for %@ (%@)", (unsigned long)index, signedIn ? @" (signed in)" : @"", videoID, reason ?: err);
+        TRFetchPlayerEx(videoID, clients, index + 1, reason, signedIn, done);
+    }];
+}
+
+static void TRFetchPlayerJSONOnce(NSString *videoID, void (^done)(NSDictionary *json, NSString *failure));
+// Exposed for innertube.x: fetch player JSON trying the plain-URL clients in turn.
+// YouTube refuses some requests at random ("Sign in to confirm you're not a bot"); the same video plays a moment later,
+// so a round where every client failed is tried again (twice) before the app is told it failed.
+void TRFetchPlayerJSON(NSString *videoID, void (^done)(NSDictionary *json, NSString *failure)) {
+    void (^d)(NSDictionary *, NSString *) = [[done copy] autorelease];
+    __block void (^attempt)(int) = nil;
+    attempt = [^(int n) {
+        TRFetchPlayerJSONOnce(videoID, ^(NSDictionary *json, NSString *failure) {
+            BOOL random = !failure || [failure rangeOfString:@"bot"].location != NSNotFound || [failure rangeOfString:@"Sign in"].location != NSNotFound
+                          || [failure rangeOfString:@"No playable stream"].location != NSNotFound;
+            if (json || n >= 2 || !random) { // a real refusal (private, removed, region ...) is not tried again
+                if (n > 0) NSLog(@"[TubeReplacer] player: %@ %@ after %d retr%@", videoID, json ? @"playable" : @"still failing", n, n == 1 ? @"y" : @"ies");
+                d(json, failure);
+                [attempt release];
+                return;
+            }
+            NSLog(@"[TubeReplacer] player: %@ failed (%@), trying again", videoID, failure);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((n + 1) * 0.8 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{ attempt(n + 1); });
+        });
+    } copy];
+    attempt(0);
+}
+static void TRFetchPlayerJSONOnce(NSString *videoID, void (^done)(NSDictionary *json, NSString *failure)) {
+    NSString *type = [TRPlayerPrefs() objectForKey:@"StreamType"];
+    // The settings app's "custom server" choices: the app gets that stream link instead (like the original tweak).
+    NSURL *override = nil;
+    if ([type isEqualToString:@"tuberepair"]) override = [NSURL URLWithString:[@"https://tuberepair.uptimetrackers.com/getvideo/" stringByAppendingString:videoID]];
+    else if ([type isEqualToString:@"custom"] && [TRPlayerPrefs()[@"CustomStreamURL"] length])
+        override = [NSURL URLWithString:[TRPlayerPrefs()[@"CustomStreamURL"] stringByReplacingOccurrencesOfString:@"%v" withString:videoID]];
+    NSArray *firstClients = TRClientsForPreference(override ? nil : type);
+    if (!override) firstClients = [firstClients arrayByAddingObjectsFromArray:@[[YoutubeClientType androidVrClient], [YoutubeClientType visionOSClient]]];
+    TRFetchPlayer(videoID, firstClients, 0, nil, ^(NSDictionary *json, NSString *failure) {
+        if (!override && !json) {
+            // age / content gated videos (an end card or link can lead to one): retry as the signed-in account
+            TRFetchPlayerEx(videoID, @[[YoutubeClientType androidClient], [YoutubeClientType androidVrClient]], 0, nil, YES, ^(NSDictionary *sj, NSString *sf) {
+                NSLog(@"[TubeReplacer] player: signed-in retry for %@: %@", videoID, sj ? @"playable" : (sf ?: @"failed"));
+                done(sj, sj ? nil : (failure ?: sf));
+            });
+            return;
+        }
+        // a live stream has no file for the custom server to give (it returns a clip that ends and restarts): play the live manifest
+        if (override && json && [json[@"videoDetails"] isKindOfClass:[NSDictionary class]] && [json[@"videoDetails"][@"isLive"] boolValue] && TRHLSURL(json)) {
+            NSLog(@"[TubeReplacer] player: %@ is live, skipping the %@ server", videoID, type);
+            done(json, nil); return;
+        }
+        if (!override) { done(json, failure); return; }
+        NSMutableDictionary *m = json ? [[json mutableCopy] autorelease] : [NSMutableDictionary dictionary];
+        if (!json) {
+            m[@"playabilityStatus"] = @{ @"status": @"OK" };
+            m[@"videoDetails"] = @{ @"videoId": videoID, @"title": @"", @"lengthSeconds": @"0" };
+        }
+        m[@"streamingData"] = @{ @"formats": @[ @{ @"itag": @18, @"url": [override absoluteString], @"mimeType": @"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                                                   @"width": @640, @"height": @360, @"bitrate": @0, @"quality": @"medium" } ] };
+        done(m, nil);
+    });
+}
+
+#pragma mark - Building YTIPlayerResponse
+
+static id TRMakeRange(NSDictionary *r) {
+    if (![r isKindOfClass:[NSDictionary class]] || !r[@"start"] || !r[@"end"]) return nil;
+    id b = TRPBBuilder(@"YTIRange");
+    if (!b) return nil;
+    TRPBSetInt(b, @"start", (int)[r[@"start"] longLongValue]);
+    TRPBSetInt(b, @"end", (int)[r[@"end"] longLongValue]);
+    return TRPBBuild(b);
+}
+
+static id TRMakeFormatStreamEx(NSString *url, NSString *mime, int itag, int bitrate, int width, int height,
+                               long long contentLength, NSString *quality, NSDictionary *initRange, NSDictionary *indexRange) {
+    id b = TRPBBuilder(@"YTIFormatStream");
+    if (!b) return nil;
+    TRPBSetInt(b, @"itag", itag);
+    TRPBSetObject(b, @"url", url);
+    TRPBSetObject(b, @"mimeType", mime);
+    TRPBSetInt(b, @"bitrate", bitrate);
+    TRPBSetInt(b, @"width", width);
+    TRPBSetInt(b, @"height", height);
+    if (contentLength > 0) TRPBSetInt64(b, @"contentLength", contentLength);
+    TRPBSetObject(b, @"quality", quality);
+    TRPBSetObject(b, @"initRange", TRMakeRange(initRange));
+    TRPBSetObject(b, @"indexRange", TRMakeRange(indexRange));
+    TRPBSetBool(b, @"stereo3D", NO);
+    TRPBSetBool(b, @"rtsp", NO);
+    return TRPBBuild(b);
+}
+
+static id TRMakeFormatStream(NSString *url, NSString *mime, int itag, int bitrate, int width, int height,
+                             long long contentLength, NSString *quality) {
+    return TRMakeFormatStreamEx(url, mime, itag, bitrate, width, height, contentLength, quality, nil, nil);
+}
+
+#pragma mark - HD (adaptive video + audio, merged by the app)
+
+// Settings > Video > Playback quality: auto (best, up to 1080p) / 1080 / 720 / 480 / 360 (plain 360p stream, no HD)
+static int TRMaxHeight(void) {
+    id q = [TRPlayerPrefs() objectForKey:@"PlaybackQuality"];
+    int h = [q respondsToSelector:@selector(intValue)] ? [q intValue] : 0;
+    if ([q isKindOfClass:[NSString class]] && [(NSString *)q isEqualToString:@"auto"]) h = 0;
+    return h > 0 ? h : 1080;
+}
+
+// "auto" keeps the muxed 360p stream next to the HD ones (always plays); an explicit 1080/720/480 uses HD streams only
+static BOOL TRHDOnly(void) {
+    id q = [TRPlayerPrefs() objectForKey:@"PlaybackQuality"];
+    return [q respondsToSelector:@selector(intValue)] && ![q isKindOfClass:[NSString class]] ? [q intValue] > 360 : ([q isKindOfClass:[NSString class]] && [(NSString *)q intValue] > 360);
+}
+
+static BOOL TRHDEnabled(void) {
+    id v = [TRPlayerPrefs() objectForKey:@"DisableHD"];
+    return !(v && [v boolValue]) && TRMaxHeight() > 360;
+}
+
+static BOOL TRHasRanges(NSDictionary *f) {
+    return [f[@"initRange"] isKindOfClass:[NSDictionary class]] && [f[@"indexRange"] isKindOfClass:[NSDictionary class]];
+}
+
+// H.264 video-only and AAC audio-only MP4 streams with plain URLs (what the apps' DASH-era merger reads).
+static NSArray *TRAdaptiveVideo(NSDictionary *json) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *f in ([TRJSONUtils arrayFromJSON:json keyPath:@"streamingData.adaptiveFormats"] ?: @[])) {
+        if (![f isKindOfClass:[NSDictionary class]]) continue;
+        NSString *url = f[@"url"], *mime = f[@"mimeType"];
+        if (![url length] || ![mime hasPrefix:@"video/mp4"] || [mime rangeOfString:@"avc1"].location == NSNotFound) continue;
+        if ([mime rangeOfString:@"mp4a"].location != NSNotFound || !TRHasRanges(f)) continue;
+        int h = [f[@"height"] intValue];
+        if (h < 144 || h > MIN(1080, TRMaxHeight())) continue;
+        [out addObject:f];
+    }
+    [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [@([b[@"height"] intValue]) compare:@([a[@"height"] intValue])];
+    }];
+    return out;
+}
+
+static NSArray *TRAdaptiveAudio(NSDictionary *json) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *f in ([TRJSONUtils arrayFromJSON:json keyPath:@"streamingData.adaptiveFormats"] ?: @[])) {
+        if (![f isKindOfClass:[NSDictionary class]]) continue;
+        NSString *url = f[@"url"], *mime = f[@"mimeType"];
+        if (![url length] || ![mime hasPrefix:@"audio/mp4"] || [mime rangeOfString:@"mp4a"].location == NSNotFound || !TRHasRanges(f)) continue;
+        [out addObject:f];
+    }
+    // itag 140 (128 kbps AAC-LC) first: the one every DASH-era player expects
+    [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        BOOL a140 = [[a[@"itag"] description] isEqualToString:@"140"], b140 = [[b[@"itag"] description] isEqualToString:@"140"];
+        if (a140 != b140) return a140 ? NSOrderedAscending : NSOrderedDescending;
+        return [@([b[@"bitrate"] intValue]) compare:@([a[@"bitrate"] intValue])];
+    }];
+    return [out count] > 2 ? [out subarrayWithRange:NSMakeRange(0, 2)] : out;
+}
+
+static NSString *TRQualityName(int h) {
+    if (h >= 1080) return @"hd1080";
+    if (h >= 720) return @"hd720";
+    if (h >= 480) return @"large";
+    if (h >= 360) return @"medium";
+    if (h >= 240) return @"small";
+    return @"tiny";
+}
+
+// Does the stream URL really answer a ranged GET? (Googlevideo refuses some URLs without a PO token.)
+static void TRProbeStream(NSString *url, NSString *ua, void (^done)(BOOL ok)) {
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:12.0];
+    [req setValue:@"bytes=0-1" forHTTPHeaderField:@"Range"];
+    if ([ua length]) [req setValue:ua forHTTPHeaderField:@"User-Agent"];
+    [NSURLConnection sendAsynchronousRequest:req queue:TRPlayerQueue()
+                           completionHandler:^(NSURLResponse *resp, NSData *data, NSError *err) {
+        NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)resp statusCode] : 0;
+        done(!err && (code == 200 || code == 206) && [data length] > 0);
+    }];
+}
+
+// ---- web (Safari) client HLS: its HLS manifest needs no GVS PO token (yt-dlp PO Token Guide); the player call may want one ----
+static NSData *TRSyncGET(NSString *url, NSString *ua, NSString *range, NSInteger *code) {
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:15.0];
+    if ([ua length]) [req setValue:ua forHTTPHeaderField:@"User-Agent"];
+    if (range) [req setValue:range forHTTPHeaderField:@"Range"];
+    NSHTTPURLResponse *resp = nil;
+    NSData *d = [NSURLConnection sendSynchronousRequest:req returningResponse:&resp error:nil];
+    if (code) *code = [resp statusCode];
+    return d;
+}
+
+static NSString *TRAbsURL(NSString *base, NSString *ref) {
+    if ([ref hasPrefix:@"http"]) return ref;
+    return [[NSURL URLWithString:ref relativeToURL:[NSURL URLWithString:base]] absoluteString];
+}
+
+// Returns the master playlist URL when it lists 480p+ variants whose playlist and first segment really load, else nil.
+static NSString *TRWebHLSForVideo(NSString *videoID) {
+    @try {
+        YoutubeClientType *client = [YoutubeClientType webClient];
+        NSString *poToken = nil;
+        NSNumber *sts = nil;
+        @try {
+            TRPOTokenSolver *solver = [TRPOTokenSolver sharedInstance];
+            if ([solver respondsToSelector:@selector(mintPOTokenOrColdStart:)]) poToken = [solver mintPOTokenOrColdStart:videoID];
+            if ([solver nsigSignatureTimestamp] > 0) sts = @([solver nsigSignatureTimestamp]);
+        } @catch (NSException *e) {}
+        NSMutableURLRequest *req = TRPlayerRequest(videoID, client);
+        [req setHTTPBody:[TRRequestBuilder playerBodyWithVideoId:videoID poToken:poToken signatureTimestamp:sts client:client]];
+        NSHTTPURLResponse *resp = nil;
+        NSData *data = [NSURLConnection sendSynchronousRequest:req returningResponse:&resp error:nil];
+        id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSDictionary *json = [parsed isKindOfClass:[NSDictionary class]] ? parsed : nil;
+        NSString *st = [TRJSONUtils stringFromJSON:json keyPath:@"playabilityStatus.status"];
+        NSString *master = TRHLSURL(json);
+        NSLog(@"[TubeReplacer] HD: web player http=%ld status=%@ hls=%@ potoken=%@", (long)[resp statusCode], st, master ? @"yes" : @"no", poToken ? @"yes" : @"no");
+        if (![master length]) return nil;
+        NSInteger code = 0;
+        NSData *md = TRSyncGET(master, client.useragent, nil, &code);
+        NSString *ms = md ? [[[NSString alloc] initWithData:md encoding:NSUTF8StringEncoding] autorelease] : nil;
+        if (code != 200 || ![ms hasPrefix:@"#EXTM3U"]) { NSLog(@"[TubeReplacer] HD: web master playlist http=%ld", (long)code); return nil; }
+        // best variant (<= 1080p, avc1)
+        NSArray *lines = [ms componentsSeparatedByString:@"\n"];
+        int bestH = 0; NSString *bestURI = nil;
+        for (NSUInteger i = 0; i + 1 < [lines count]; i++) {
+            NSString *l = lines[i];
+            if (![l hasPrefix:@"#EXT-X-STREAM-INF"]) continue;
+            NSRange r = [l rangeOfString:@"RESOLUTION="];
+            int h = 0;
+            if (r.location != NSNotFound) {
+                NSString *rest = [l substringFromIndex:r.location + r.length];
+                NSArray *wh = [[[rest componentsSeparatedByString:@","] objectAtIndex:0] componentsSeparatedByString:@"x"];
+                if ([wh count] == 2) h = [wh[1] intValue];
+            }
+            BOOL avc = [l rangeOfString:@"avc1"].location != NSNotFound;
+            NSString *uri = [lines[i + 1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (avc && h <= 1080 && h > bestH && [uri length]) { bestH = h; bestURI = uri; }
+        }
+        if (bestH < 480 || !bestURI) { NSLog(@"[TubeReplacer] HD: web HLS has no 480p+ avc1 variant (best %d)", bestH); return nil; }
+        NSString *vurl = TRAbsURL(master, bestURI);
+        NSData *vd = TRSyncGET(vurl, client.useragent, nil, &code);
+        NSString *vs = vd ? [[[NSString alloc] initWithData:vd encoding:NSUTF8StringEncoding] autorelease] : nil;
+        if (code != 200 || ![vs hasPrefix:@"#EXTM3U"]) { NSLog(@"[TubeReplacer] HD: web variant playlist http=%ld", (long)code); return nil; }
+        NSString *seg = nil;
+        for (NSString *l in [vs componentsSeparatedByString:@"\n"]) {
+            NSString *t = [l stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if ([t length] && ![t hasPrefix:@"#"]) { seg = t; break; }
+            if ([t hasPrefix:@"#EXT-X-MAP"]) { NSRange u = [t rangeOfString:@"URI=\""]; if (u.location != NSNotFound) { NSString *x = [t substringFromIndex:u.location + 5]; seg = [[x componentsSeparatedByString:@"\""] objectAtIndex:0]; break; } }
+        }
+        if (![seg length]) return nil;
+        TRSyncGET(TRAbsURL(vurl, seg), client.useragent, @"bytes=0-1", &code);
+        if (code != 200 && code != 206) { NSLog(@"[TubeReplacer] HD: web HLS segment http=%ld", (long)code); return nil; }
+        NSLog(@"[TubeReplacer] HD: web HLS ok for %@ (%dp)", videoID, bestH);
+        return master;
+    } @catch (NSException *e) {
+        NSLog(@"[TubeReplacer] HD: web HLS failed %@", e);
+        return nil;
+    }
+}
+
+// signatureTimestamp of the current web player script (the web player call is refused with "page needs to be reloaded" without it)
+static NSNumber *TRSignatureTimestamp(void) {
+    static NSNumber *cached = nil; static NSTimeInterval at = 0;
+    @synchronized ([TRJSONUtils class]) { if (cached && [NSDate timeIntervalSinceReferenceDate] - at < 6 * 3600) return cached; }
+    @try {
+        TRPOTokenSolver *solver = [TRPOTokenSolver sharedInstance];
+        if ([solver nsigSignatureTimestamp] > 0) { NSNumber *n = @([solver nsigSignatureTimestamp]); @synchronized ([TRJSONUtils class]) { cached = [n retain]; at = [NSDate timeIntervalSinceReferenceDate]; } return n; }
+    } @catch (NSException *e) {}
+    NSInteger code = 0;
+    NSData *d = TRSyncGET(@"https://www.youtube.com/iframe_api", nil, nil, &code);
+    NSString *t = d ? [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] autorelease] : nil;
+    NSRange r = [t rangeOfString:@"player\\/"];
+    if (r.location == NSNotFound) { NSLog(@"[TubeReplacer] sts: no player id (http %ld)", (long)code); return nil; }
+    NSString *rest = [t substringFromIndex:r.location + r.length];
+    NSRange e = [rest rangeOfString:@"\\/"];
+    if (e.location == NSNotFound || e.location > 16) return nil;
+    NSString *hash = [rest substringToIndex:e.location];
+    NSData *js = TRSyncGET([NSString stringWithFormat:@"https://www.youtube.com/s/player/%@/player_ias.vflset/en_US/base.js", hash], nil, nil, &code);
+    NSString *src = js ? [[[NSString alloc] initWithData:js encoding:NSUTF8StringEncoding] autorelease] : nil;
+    NSNumber *out = nil;
+    for (NSString *key in @[@"signatureTimestamp:", @"sts:"]) {
+        NSRange k = [src rangeOfString:key];
+        if (k.location == NSNotFound) continue;
+        int v = [[src substringWithRange:NSMakeRange(k.location + k.length, MIN((NSUInteger)6, [src length] - k.location - k.length))] intValue];
+        if (v > 10000) { out = @(v); break; }
+    }
+    NSLog(@"[TubeReplacer] sts: player %@ -> %@ (script http %ld)", hash, out ?: @"-", (long)code);
+    if (out) @synchronized ([TRJSONUtils class]) { cached = [out retain]; at = [NSDate timeIntervalSinceReferenceDate]; }
+    return out;
+}
+
+
+static NSMutableArray *TRLiveSabrStreams(void) {
+    static NSMutableArray *a = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ a = [[NSMutableArray alloc] init]; });
+    return a;
+}
+
+static void TRAdoptSabrStream(TRSabrStream *stream) {
+    NSMutableArray *live = TRLiveSabrStreams();
+    @synchronized (live) {
+        [live addObject:stream];
+        // the app may already be asking for the next video: keep the current and the previous one
+        while ([live count] > 2) {
+            TRSabrStream *old = [live objectAtIndex:0];
+            [old cleanup];
+            [live removeObjectAtIndex:0];
+        }
+    }
+}
+
+// Build + start a SABR stream from a web-client player response. Returns the HLS URL or nil.
+static TRSabrStream *TRCreateSabrStream(NSString *videoID, NSDictionary *webJSON, int maxHeight) {
+    NSString *sabrURL = [TRJSONUtils stringFromJSON:webJSON keyPath:@"streamingData.serverAbrStreamingUrl"];
+    NSString *ustreamConfig = [TRJSONUtils stringFromJSON:webJSON keyPath:@"playerConfig.mediaCommonConfig.mediaUstreamerRequestConfig.videoPlaybackUstreamerConfig"];
+    NSString *pstatus = [TRJSONUtils stringFromJSON:webJSON keyPath:@"playabilityStatus.status"];
+    NSString *preason = [TRJSONUtils stringFromJSON:webJSON keyPath:@"playabilityStatus.reason"];
+    NSLog(@"[TubeReplacer] SABR: web player status=%@ reason=%@ sabrURL=%d ustreamConfig=%d adaptive=%lu keys=%@", pstatus, preason, (int)[sabrURL length] > 0, (int)[ustreamConfig length] > 0,
+          (unsigned long)[[TRJSONUtils arrayFromJSON:webJSON keyPath:@"streamingData.adaptiveFormats"] count],
+          [[[webJSON[@"streamingData"] isKindOfClass:[NSDictionary class]] ? webJSON[@"streamingData"] : @{} allKeys] componentsJoinedByString:@","]);
+    if (![sabrURL length] || ![ustreamConfig length]) return nil;
+
+    NSMutableArray *adaptive = [NSMutableArray array];
+    for (NSDictionary *f in [TRJSONUtils arrayFromJSON:webJSON keyPath:@"streamingData.adaptiveFormats"]) {
+        NSString *mime = f[@"mimeType"];
+        if ([mime rangeOfString:@"codecs=\"vp9"].location != NSNotFound) continue;  // no VP9 / AV1 / Opus on these devices
+        if ([mime rangeOfString:@"codecs=\"vp09"].location != NSNotFound) continue;
+        if ([mime rangeOfString:@"codecs=\"av01"].location != NSNotFound) continue;
+        if ([mime rangeOfString:@"codecs=\"opus"].location != NSNotFound) continue;
+        TRAdaptiveFormat *format = [[[TRAdaptiveFormat alloc] init] autorelease];
+        format.itag = [f[@"itag"] unsignedIntValue];
+        format.url = f[@"url"];
+        format.xtags = f[@"xtags"];
+        format.mimeType = mime;
+        format.bitrate = [f[@"bitrate"] unsignedIntValue];
+        format.width = [f[@"width"] intValue];
+        format.height = [f[@"height"] intValue];
+        format.lastModified = f[@"lastModified"];
+        if (f[@"contentLength"]) format.contentLength = strtoul([[f[@"contentLength"] description] UTF8String], NULL, 10);
+        format.quality = f[@"quality"];
+        format.qualityLabel = f[@"qualityLabel"];
+        format.fps = [f[@"fps"] intValue];
+        format.projectionType = f[@"projectionType"];
+        format.averageBitrate = [f[@"averageBitrate"] unsignedIntValue];
+        if (f[@"approxDurationMs"]) format.approxDurationMs = strtoul([[f[@"approxDurationMs"] description] UTF8String], NULL, 10);
+        format.qualityOrdinal = f[@"qualityOrdinal"];
+        format.loudnessDb = [f[@"loudnessDb"] doubleValue];
+        format.trackAbsoluteLoudnessLkfs = [f[@"trackAbsoluteLoudnessLkfs"] doubleValue];
+        format.audioSampleRate = [f[@"audioSampleRate"] intValue];
+        format.audioQuality = f[@"audioQuality"];
+        [adaptive addObject:format];
+    }
+    if (![adaptive count]) { NSLog(@"[TubeReplacer] SABR: no H.264/AAC formats left after filtering"); return nil; }
+
+    __block TRSabrStream *stream = nil;
+    void (^make)(void) = ^{
+        stream = [[TRSabrStream alloc] initWithStreamUrl:sabrURL ustreamConfig:ustreamConfig formats:adaptive videoId:videoID];
+        stream.maxHeight = maxHeight;
+        // these apps have no hook that reloads the player or reports the play position
+        stream.currentPlayerTimeFunction = ^double{ return 0.0; };
+        stream.reloadPlayerFunction = ^{ NSLog(@"[TubeReplacer] SABR stream asked for a player reload (ignored)"); };
+        [stream start];
+    };
+    if ([NSThread isMainThread]) make(); else dispatch_sync(dispatch_get_main_queue(), make);
+    if (!stream) return nil;
+    [stream autorelease];
+
+    for (int i = 0; i < 60 && stream.httpServerRunner.port == 0 && !stream.isStreamBad; i++) [NSThread sleepForTimeInterval:0.05];
+    if (stream.isStreamBad) { NSLog(@"[TubeReplacer] SABR: no usable stream for %@", videoID); return nil; }
+    return stream;
+}
+
+__attribute__((unused)) static NSString *TRStartSabrHLS(NSString *videoID, NSDictionary *webJSON) {
+    TRSabrStream *stream = TRCreateSabrStream(videoID, webJSON, 0);
+    if (!stream || stream.httpServerRunner.port == 0) return nil;
+    TRAdoptSabrStream(stream);
+    return [[stream URL] absoluteString];
+}
+
+// The token solver (botguard + signature timestamp) is normally started by the old device-registration
+// hook, which the newer apps never reach. Start it ourselves; the web player refuses to answer without it.
+static void TREnsureSolverStarted(void) {
+    TRPOTokenSolver *solver = [TRPOTokenSolver sharedInstance];
+    if ([solver isReadyToMintTokens] || [solver isPOTokenEngineStarting]) return;
+    NSLog(@"[TubeReplacer] HD: starting the token engine");
+    if (![solver errorAlert]) solver.errorAlert = ^(NSString *text) { NSLog(@"[TubeReplacer] token engine: %@", text); };
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([solver isReadyToMintTokens] || [solver isPOTokenEngineStarting]) return;
+        [solver setupPOTokenGenerationWithAuth:nil];
+    });
+}
+
+
+// Web client SABR -> local HLS (the stream the vanilla tweak plays on 1.x/2.0). Returns the master playlist URL or nil.
+__attribute__((unused)) static NSString *TRSabrHLSForVideo(NSString *videoID) {
+    @try {
+        TRPOTokenSolver *solver = [TRPOTokenSolver sharedInstance];
+        TREnsureSolverStarted();
+        for (int i = 0; i < 100 && ![solver isWebViewReady]; i++) [NSThread sleepForTimeInterval:0.1];
+        for (int i = 0; i < 100 && [solver nsigSignatureTimestamp] <= 0 && ![solver nsigJS]; i++) [NSThread sleepForTimeInterval:0.1];
+        NSLog(@"[TubeReplacer] SABR: solver webview=%d nsigJS=%@ ts=%d engineReady=%d", (int)[solver isWebViewReady], [solver nsigJS] ? @"yes" : @"no", (int)[solver nsigSignatureTimestamp], (int)[solver isReadyToMintTokens]);
+        NSString *poToken = [solver respondsToSelector:@selector(mintPOTokenOrColdStart:)] ? [solver mintPOTokenOrColdStart:videoID] : nil;
+        NSNumber *sts = TRSignatureTimestamp();
+        YoutubeClientType *c = [YoutubeClientType webClient];
+        NSData *body = [TRRequestBuilder playerBodyWithVideoId:videoID poToken:poToken signatureTimestamp:sts client:c];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/player?prettyPrint=false"]
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20.0];
+        [req setHTTPMethod:@"POST"]; [req setHTTPBody:body];
+        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        if ([c.useragent length]) [req setValue:c.useragent forHTTPHeaderField:@"User-Agent"];
+        NSData *data = [NSURLConnection sendSynchronousRequest:req returningResponse:nil error:nil];
+        id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        return [parsed isKindOfClass:[NSDictionary class]] ? TRStartSabrHLS(videoID, parsed) : nil;
+    } @catch (NSException *e) { NSLog(@"[TubeReplacer] SABR failed: %@", e); return nil; }
+}
+
+// ---- SABR download + local merge: the web player only offers SABR, so fetch the whole video through it and
+// merge video + audio into one progressive MP4 on 127.0.0.1 (the muxed kind of stream the old apps accept) ----
+static NSMutableDictionary *TRSabrMuxEntries(void) {
+    static NSMutableDictionary *d = nil; static dispatch_once_t once;
+    dispatch_once(&once, ^{ d = [[NSMutableDictionary alloc] init]; });
+    return d;
+}
+
+static NSDictionary *TRMuxedEntry(NSDictionary *v, NSDictionary *a, NSString *url, long long length);
+static NSDictionary *TRSabrMuxEntry(NSString *videoID, NSDictionary *primary) {
+    int seconds = [[TRJSONUtils stringFromJSON:primary keyPath:@"videoDetails.lengthSeconds"] intValue];
+    if (seconds <= 0 || seconds > 20 * 60) { NSLog(@"[TubeReplacer] SABR mux: %@ is %d s long, not downloading it (limit 20 min)", videoID, seconds); return nil; }
+    @synchronized (TRSabrMuxEntries()) {
+        NSDictionary *hit = TRSabrMuxEntries()[videoID];
+        if (hit) {
+            int st = TRMuxJobWait(hit[@"url"], 28);
+            if (st == 1) return hit;
+            if (st == 0) return nil;
+            [TRSabrMuxEntries() removeObjectForKey:videoID];
+        }
+    }
+    @try {
+        TRPOTokenSolver *solver = [TRPOTokenSolver sharedInstance];
+        TREnsureSolverStarted();
+        for (int i = 0; i < 100 && ![solver isWebViewReady]; i++) [NSThread sleepForTimeInterval:0.1];
+        for (int i = 0; i < 100 && [solver nsigSignatureTimestamp] <= 0 && ![solver nsigJS]; i++) [NSThread sleepForTimeInterval:0.1];
+        NSString *poToken = [solver respondsToSelector:@selector(mintPOTokenOrColdStart:)] ? [solver mintPOTokenOrColdStart:videoID] : nil;
+        NSNumber *sts = TRSignatureTimestamp();
+        YoutubeClientType *c = [YoutubeClientType webClient];
+        NSData *body = [TRRequestBuilder playerBodyWithVideoId:videoID poToken:poToken signatureTimestamp:sts client:c];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/player?prettyPrint=false"]
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20.0];
+        [req setHTTPMethod:@"POST"]; [req setHTTPBody:body];
+        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        if ([c.useragent length]) [req setValue:c.useragent forHTTPHeaderField:@"User-Agent"];
+        NSData *data = [NSURLConnection sendSynchronousRequest:req returningResponse:nil error:nil];
+        id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if (![parsed isKindOfClass:[NSDictionary class]]) return nil;
+        int cap = TRMaxHeight();
+        TRSabrStream *stream = TRCreateSabrStream(videoID, parsed, cap);
+        if (!stream) return nil;
+        [stream retain];
+        NSString *url = TRMuxStartLocalJob(videoID, ^NSDictionary *(NSString **why) {
+            TRSabrMedia *V = stream.videoStream, *A = stream.audioStream;
+            NSTimeInterval t0 = [NSDate timeIntervalSinceReferenceDate];
+            // wait for both init segments and the segment lists
+            while (!(V.isReadyForPlayback && A.isReadyForPlayback && [V.segmentIndexes count] && [A.segmentIndexes count])) {
+                if (stream.isStreamBad || [NSDate timeIntervalSinceReferenceDate] - t0 > 40) { *why = @"SABR never became ready"; return nil; }
+                [NSThread sleepForTimeInterval:0.2];
+            }
+            NSUInteger nv = [V.segmentIndexes count], na = [A.segmentIndexes count];
+            NSLog(@"[TubeReplacer] SABR mux %@: itag %d video %lu segments, itag %d audio %lu segments", videoID, V.itag, (unsigned long)nv, A.itag, (unsigned long)na);
+            NSUInteger lastV = 0, lastA = 0; int stalls = 0; NSTimeInterval lastLog = 0;
+            while (YES) {
+                NSUInteger fv = 0, fa = 0; // first missing segment (1-based), 0 = none
+                for (NSUInteger i = 1; i <= nv; i++) if (!V.segmentData[@(i)]) { fv = i; break; }
+                for (NSUInteger i = 1; i <= na; i++) if (!A.segmentData[@(i)]) { fa = i; break; }
+                if (!fv && !fa) break;
+                if (stream.isStreamBad) { *why = @"SABR failed"; return nil; }
+                NSUInteger haveV = [V.segmentData count], haveA = [A.segmentData count];
+                if (haveV == lastV && haveA == lastA) { if (++stalls > 40) { *why = @"SABR stalled"; return nil; } } else stalls = 0;
+                lastV = haveV; lastA = haveA;
+                // time of the earliest missing segment, ms
+                uint32_t tv = fv ? (fv == 1 ? 0 : [V.segmentIndexesCombined[fv - 2] unsignedIntValue]) : UINT32_MAX;
+                uint32_t ta = fa ? (fa == 1 ? 0 : [A.segmentIndexesCombined[fa - 2] unsignedIntValue]) : UINT32_MAX;
+                uint32_t tms = MIN(tv, ta);
+                if ([NSDate timeIntervalSinceReferenceDate] - lastLog > 3) {
+                    lastLog = [NSDate timeIntervalSinceReferenceDate];
+                    NSLog(@"[TubeReplacer] SABR mux %@: video %lu/%lu audio %lu/%lu (asking from %u ms, busy=%d)", videoID, (unsigned long)haveV, (unsigned long)nv, (unsigned long)haveA, (unsigned long)na, (unsigned)tms, (int)stream.currentlyRequestingInNormal);
+                }
+                if (!stream.currentlyRequestingInNormal) [stream requestAdditionalData:(int)tms state:TRSabrBufferingNormal];
+                [NSThread sleepForTimeInterval:0.25];
+                if ([NSDate timeIntervalSinceReferenceDate] - t0 > 140) { *why = @"SABR download too slow"; return nil; }
+            }
+            NSLog(@"[TubeReplacer] SABR mux %@: downloaded in %.0fs", videoID, [NSDate timeIntervalSinceReferenceDate] - t0);
+            NSMutableArray *vs = [NSMutableArray array], *as = [NSMutableArray array];
+            for (NSUInteger i = 1; i <= nv; i++) [vs addObject:V.segmentData[@(i)]];
+            for (NSUInteger i = 1; i <= na; i++) [as addObject:A.segmentData[@(i)]];
+            NSDictionary *r = @{ @"vinit": V.rawHeader ?: [NSData data], @"vsegs": vs, @"ainit": A.rawHeader ?: [NSData data], @"asegs": as };
+            return r;
+        });
+        // the stream is released once the job is over
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            [NSThread sleepForTimeInterval:200];
+            [stream cleanup];
+            [stream release];
+        });
+        if (!url) return nil;
+        int h = cap > 0 ? cap : 1080;
+        NSDictionary *entry = TRMuxedEntry(@{ @"height": @(h), @"width": @(h * 16 / 9), @"bitrate": @0, @"mimeType": @"video/mp4; codecs=\"avc1.64001F\"" },
+                                           @{ @"bitrate": @0 }, url, 0);
+        @synchronized (TRSabrMuxEntries()) {
+            if ([TRSabrMuxEntries() count] > 3) [TRSabrMuxEntries() removeAllObjects];
+            TRSabrMuxEntries()[videoID] = entry;
+        }
+        NSLog(@"[TubeReplacer] SABR mux: %@ downloading in the background -> %@", videoID, url);
+        // answer the player request only once the file exists (else the app errors out while the download is still running)
+        int st = TRMuxJobWait(url, 28);
+        if (st != 1) {
+            NSLog(@"[TubeReplacer] SABR mux: %@ not ready in time (%@), keeping 360p for now", videoID, st < 0 ? @"failed" : @"still downloading");
+            if (st < 0) @synchronized (TRSabrMuxEntries()) { [TRSabrMuxEntries() removeObjectForKey:videoID]; }
+            // a retry finds the finished file in the cache
+            return nil;
+        }
+        return entry;
+    } @catch (NSException *e) { NSLog(@"[TubeReplacer] SABR mux failed: %@", e); }
+    return nil;
+}
+
+static BOOL TRAppHasHLS(void) {
+    // the apps from 2.2.0 on (MLHLSProxy / MLRemoteHLSPlaylist / MLHLSRemotePlaylist) play an HLS master playlist; only 2.1.x only merges separate video/audio
+    return NSClassFromString(@"MLHLSProxy") || NSClassFromString(@"MLRemoteHLSPlaylist") || NSClassFromString(@"MLHLSRemotePlaylist") ||
+           ([NSClassFromString(@"MLMergedStreamHTTPResponse") class] == nil);
+}
+
+// Local mux: separate H.264 video + AAC audio merged into one progressive MP4 on 127.0.0.1 (what the old apps play as a normal muxed stream).
+static NSDictionary *TRWithPot(NSDictionary *f, NSString *pot) {
+    if (![pot length]) return f;
+    NSMutableDictionary *m = [NSMutableDictionary dictionaryWithDictionary:f];
+    NSString *enc = [pot stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+    enc = [enc stringByReplacingOccurrencesOfString:@"+" withString:@"%2B"];
+    enc = [enc stringByReplacingOccurrencesOfString:@"/" withString:@"%2F"];
+    enc = [enc stringByReplacingOccurrencesOfString:@"=" withString:@"%3D"];
+    NSString *u = f[@"url"];
+    m[@"url"] = [u stringByAppendingFormat:@"%@pot=%@", [u rangeOfString:@"?"].location == NSNotFound ? @"?" : @"&", enc];
+    return m;
+}
+
+static NSDictionary *TRMuxedEntry(NSDictionary *v, NSDictionary *a, NSString *url, long long length) {
+    int h = [v[@"height"] intValue];
+    NSString *avc = @"avc1.64001F";
+    NSRange cr = [v[@"mimeType"] rangeOfString:@"avc1."];
+    if (cr.location != NSNotFound) {
+        NSString *rest = [v[@"mimeType"] substringFromIndex:cr.location];
+        avc = [[[[rest componentsSeparatedByString:@"\""] objectAtIndex:0] componentsSeparatedByString:@","] objectAtIndex:0];
+    }
+    return @{ @"url": url, @"itag": @(h >= 1080 ? 37 : (h >= 720 ? 22 : (h >= 480 ? 59 : (h >= 240 ? 36 : 17)))),
+              @"mimeType": [NSString stringWithFormat:@"video/mp4; codecs=\"%@, mp4a.40.2\"", avc],
+              @"width": v[@"width"] ?: @0, @"height": @(h),
+              @"bitrate": @([v[@"bitrate"] intValue] + [a[@"bitrate"] intValue]),
+              @"contentLength": @(length), @"quality": TRQualityName(h),
+              @"qualityLabel": [NSString stringWithFormat:@"%dp", h] };
+}
+
+// Muxed HD formats (best first), or nil. The best one is built now (proving the links last past the first minute); the others are built when picked.
+static NSArray *TRMuxedHDEx(NSString *videoID, NSDictionary *primary, NSString *mediaUA, BOOL allowPot);
+static NSArray *TRMuxedHD(NSString *videoID, NSDictionary *primary) { return TRMuxedHDEx(videoID, primary, nil, YES); }
+static NSArray *TRMuxedHDEx(NSString *videoID, NSDictionary *primary, NSString *mediaUA, BOOL allowPot) {
+    @try {
+        if ([TRJSONUtils boolFromJSON:primary keyPath:@"videoDetails.isLive"]) return nil;
+        NSArray *vs = TRAdaptiveVideo(primary), *as = TRAdaptiveAudio(primary);
+        NSMutableArray *cands = [NSMutableArray array];
+        NSMutableSet *seen = [NSMutableSet set];
+        for (NSDictionary *f in vs) { if ([f[@"height"] intValue] >= 480 && ![seen containsObject:f[@"height"]]) { [seen addObject:f[@"height"]]; [cands addObject:f]; } }
+        if (![cands count] || ![as count]) { NSLog(@"[TubeReplacer] mux: no HD adaptive streams for %@ (video %lu, audio %lu)", videoID, (unsigned long)[vs count], (unsigned long)[as count]); return nil; }
+        NSString *ua = mediaUA ?: [YoutubeClientType androidClient].useragent;
+        NSString *pot = nil;
+        BOOL potTried = !allowPot;
+        for (NSUInteger i = 0; i < [cands count] && i < 3; i++) {
+            NSDictionary *v = TRWithPot(cands[i], pot), *a = TRWithPot(as[0], pot);
+            NSString *why = nil;
+            NSDictionary *r = TRMuxCreate(v, a, ua, &why);
+            if (!r && !potTried && [why rangeOfString:@"403"].location != NSNotFound) {
+                // YouTube serves these links for the first minute only without a PO token
+                potTried = YES;
+                @try {
+                    TRPOTokenSolver *solver = [TRPOTokenSolver sharedInstance];
+                    if ([solver respondsToSelector:@selector(mintPOTokenOrColdStart:)]) pot = [solver mintPOTokenOrColdStart:videoID];
+                } @catch (NSException *e) {}
+                NSLog(@"[TubeReplacer] mux: links refused for %@, retrying with a PO token (%@)", videoID, [pot length] ? @"minted" : @"none");
+                if ([pot length]) {
+                    v = TRWithPot(cands[i], pot); a = TRWithPot(as[0], pot);
+                    r = TRMuxCreate(v, a, ua, &why);
+                }
+            }
+            if (!r) { NSLog(@"[TubeReplacer] mux: %dp failed for %@: %@", [v[@"height"] intValue], videoID, why); continue; }
+            NSLog(@"[TubeReplacer] mux: %dp ready for %@ (%@ bytes%@)", [v[@"height"] intValue], videoID, r[@"length"], pot ? @", with PO token" : @"");
+            NSMutableArray *out = [NSMutableArray arrayWithObject:TRMuxedEntry(v, a, r[@"url"], [r[@"length"] longLongValue])];
+            for (NSUInteger j = i + 1; j < [cands count] && [out count] < 3; j++) {
+                NSDictionary *v2 = TRWithPot(cands[j], pot);
+                NSString *lazy = TRMuxLazyURL(v2, a, ua);
+                long long est = [cands[j][@"contentLength"] longLongValue] + [as[0][@"contentLength"] longLongValue];
+                if (lazy) [out addObject:TRMuxedEntry(v2, a, lazy, est)];
+            }
+            return out;
+        }
+    } @catch (NSException *e) { NSLog(@"[TubeReplacer] mux: exception %@", e); }
+    return nil;
+}
+
+// Finds HD streams and calls done with their player JSON, or nil when there are none / they do not play.
+// Tries the primary response, then the other clients in turn; each candidate's streams are probed first.
+static void TRTryHDClient(NSString *videoID, NSArray *clients, NSUInteger index, NSDictionary *candidate, NSString *ua, void (^done)(NSDictionary *hd));
+static void TRFetchHDFallback(NSString *videoID, NSDictionary *primary, void (^done)(NSDictionary *hd));
+// ---- TubeX 1.1.4's InnerTube calls, byte for byte (TXInnertube +contextForClient: / +call:body:client:token:completion:) ----
+// clients: 1 = WEB, 5 = IOS, 7 = TVHTML5, 3 = ANDROID, 101 = VISIONOS
+static NSString *TRTXLang(void) { NSString *l = [[NSLocale preferredLanguages] firstObject]; return [l length] >= 2 ? [l substringToIndex:2] : @"en"; }
+static NSString *TRTXRegion(void) { NSString *r = [[NSLocale currentLocale] objectForKey:NSLocaleCountryCode]; return [r length] ? r : @"US"; }
+static NSDictionary *TRTXClient(int c) {
+    NSMutableDictionary *m = [NSMutableDictionary dictionaryWithObjectsAndKeys:TRTXLang(), @"hl", TRTXRegion(), @"gl", nil];
+    switch (c) {
+        case 5: [m addEntriesFromDictionary:@{ @"clientName": @"IOS", @"clientVersion": @"20.10.4", @"deviceMake": @"Apple", @"deviceModel": @"iPhone16,2", @"osName": @"iPhone", @"osVersion": @"18.3.2.22D82" }]; break;
+        case 7: [m addEntriesFromDictionary:@{ @"clientName": @"TVHTML5", @"clientVersion": @"7.20250209.19.00", @"platform": @"TV", @"deviceMake": @"Samsung", @"deviceModel": @"SmartTV", @"osName": @"Tizen", @"osVersion": @"6.0" }]; break;
+        case 101: [m addEntriesFromDictionary:@{ @"clientName": @"VISIONOS", @"clientVersion": @"0.1", @"deviceMake": @"Apple", @"deviceModel": @"RealityDevice14,1", @"osName": @"visionOS", @"osVersion": @"1.0.21N305" }]; break;
+        case 3: [m addEntriesFromDictionary:@{ @"clientName": @"ANDROID", @"clientVersion": @"20.10.38", @"androidSdkVersion": @30, @"osName": @"Android", @"osVersion": @"11" }]; break;
+        default: [m addEntriesFromDictionary:@{ @"clientName": @"WEB", @"clientVersion": @"2.20250312.04.00" }]; break;
+    }
+    return m;
+}
+static NSString *TRTXUserAgent(int c) {
+    switch (c) {
+        case 7: return @"Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/4.0 Chrome/76.0.3809.146 TV Safari/537.36";
+        case 5: return @"com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+        case 3: return @"com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
+        case 101: return @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+        default: return @"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+    }
+}
+static NSString *gTRTXVisitor = nil;
+static NSDictionary *TRTXCall(NSString *endpoint, NSDictionary *body, int c) {
+    NSMutableDictionary *client = [[TRTXClient(c) mutableCopy] autorelease];
+    NSString *vd = nil; @synchronized ([TRJSONUtils class]) { vd = [[gTRTXVisitor retain] autorelease]; }
+    if ([vd length]) client[@"visitorData"] = vd;
+    NSMutableDictionary *b = [NSMutableDictionary dictionaryWithDictionary:body ?: @{}];
+    b[@"context"] = @{ @"client": client };
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"%@%@?prettyPrint=false", @"https://www.youtube.com/youtubei/v1/", endpoint]]
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20.0];
+    [req setHTTPMethod:@"POST"];
+    [req setHTTPBody:[NSJSONSerialization dataWithJSONObject:b options:0 error:nil]];
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:TRTXUserAgent(c) forHTTPHeaderField:@"User-Agent"];
+    [req setValue:[NSString stringWithFormat:@"%d", c] forHTTPHeaderField:@"X-YouTube-Client-Name"];
+    [req setValue:client[@"clientVersion"] forHTTPHeaderField:@"X-YouTube-Client-Version"];
+    [req setValue:@"https://www.youtube.com" forHTTPHeaderField:@"Origin"];
+    [req setValue:TRTXLang() forHTTPHeaderField:@"Accept-Language"];
+    if ([vd length]) [req setValue:vd forHTTPHeaderField:@"X-Goog-Visitor-Id"];
+    NSHTTPURLResponse *resp = nil;
+    NSData *d = [NSURLConnection sendSynchronousRequest:req returningResponse:&resp error:nil];
+    id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    if (![j isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *nv = [TRJSONUtils stringFromJSON:j keyPath:@"responseContext.visitorData"];
+    if ([nv length]) @synchronized ([TRJSONUtils class]) { if (![gTRTXVisitor isEqualToString:nv]) { [gTRTXVisitor release]; gTRTXVisitor = [nv copy]; } }
+    return j;
+}
+// +ensureVisitorData: - an anonymous visitor id from visitor_id before the first call
+static void TRTXEnsureVisitor(void) {
+    BOOL have; @synchronized ([TRJSONUtils class]) { have = [gTRTXVisitor length] > 0; }
+    if (have) return;
+    TRTXCall(@"visitor_id", @{}, 1);
+    @synchronized ([TRJSONUtils class]) { NSLog(@"[TubeReplacer] TubeX visitor: %@", [gTRTXVisitor length] ? @"got one" : @"none"); }
+}
+// +player:client:completion:
+static NSDictionary *TRTXPlayer(NSString *videoID, int c) {
+    TRTXEnsureVisitor();
+    NSDictionary *j = TRTXCall(@"player", @{ @"videoId": videoID, @"contentCheckOk": @YES, @"racyCheckOk": @YES }, c);
+    NSLog(@"[TubeReplacer] TubeX player %@ client %d: %@ (%@) adaptive=%lu hls=%@", videoID, c,
+          [TRJSONUtils stringFromJSON:j keyPath:@"playabilityStatus.status"] ?: @"no answer", [TRJSONUtils stringFromJSON:j keyPath:@"playabilityStatus.reason"] ?: @"-",
+          (unsigned long)[[TRJSONUtils arrayFromJSON:j keyPath:@"streamingData.adaptiveFormats"] count], [TRJSONUtils stringFromJSON:j keyPath:@"streamingData.hlsManifestUrl"] ? @"yes" : @"no");
+    return j;
+}
+
+// caption tracks for the apps that list them (14.x+): the visionOS / iOS answers carry the list when the web one has none
+NSArray *TRTXCaptionTracks(NSString *videoID) {
+    for (NSNumber *c in @[@101, @5]) {
+        NSDictionary *j = TRTXPlayer(videoID, [c intValue]);
+        NSArray *t = [TRJSONUtils arrayFromJSON:j keyPath:@"captions.playerCaptionsTracklistRenderer.captionTracks"];
+        if ([t count]) { NSLog(@"[TubeReplacer] captions: %lu track(s) for %@ from client %@", (unsigned long)[t count], videoID, c); return t; }
+    }
+    return nil;
+}
+
+// TubeX's way to HD (reverse engineered from TubeX 1.1.4): the visionOS client's adaptive links play to the end
+// without a PO token; the video and audio fragments (found through each stream's sidx index) are joined locally.
+static NSArray *TRVisionOSHD(NSString *videoID) {
+    @try {
+        NSDictionary *j = nil;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            j = TRTXPlayer(videoID, 101);
+            if ([[TRJSONUtils stringFromJSON:j keyPath:@"playabilityStatus.status"] isEqualToString:@"OK"]) break;
+            // YouTube turns some requests down at random (UNPLAYABLE): a fresh visitor id and another try, like reopening the video
+            @synchronized ([TRJSONUtils class]) { [gTRTXVisitor release]; gTRTXVisitor = nil; }
+            [NSThread sleepForTimeInterval:0.4 * (attempt + 1)];
+        }
+        if (![j isKindOfClass:[NSDictionary class]]) { NSLog(@"[TubeReplacer] HD visionOS: no player answer for %@", videoID); return nil; }
+        NSString *st = [TRJSONUtils stringFromJSON:j keyPath:@"playabilityStatus.status"];
+        NSUInteger na = [TRJSONUtils arrayFromJSON:j keyPath:@"streamingData.adaptiveFormats"] ? [[TRJSONUtils arrayFromJSON:j keyPath:@"streamingData.adaptiveFormats"] count] : 0;
+        NSLog(@"[TubeReplacer] HD visionOS: %@ status %@, %lu adaptive format(s)", videoID, st, (unsigned long)na);
+        if (![st isEqualToString:@"OK"] || !na) return nil;
+        id one = [TRPlayerPrefs() objectForKey:@"HDSingleFile"];
+        if (TRAppHasHLS() && !(one && [one boolValue])) {
+            // TubeX's local stream server: the playlist is ready after two small range requests per stream, each fragment
+            // is converted to MPEG-TS when the player asks for it (playback starts at once and buffers while playing)
+            NSArray *vs = TRAdaptiveVideo(j), *as = TRAdaptiveAudio(j);
+            NSMutableArray *pick = [NSMutableArray array]; NSMutableSet *hs = [NSMutableSet set];
+            // every quality from 1080p down to 144p (360p is the app's own muxed stream already)
+            for (NSDictionary *f in vs) {
+                int h = [f[@"height"] intValue];
+                if (h < 144 || h == 360 || [hs containsObject:f[@"height"]]) continue;
+                if (h != 144 && h != 240 && h != 480 && h != 720 && h != 1080) continue;
+                [hs addObject:f[@"height"]]; [pick addObject:f];
+            }
+            if ([pick count] && [as count]) {
+                NSString *why = nil;
+                NSTimeInterval t0 = [NSDate timeIntervalSinceReferenceDate];
+                NSArray *okIdx = nil;
+                NSString *master = TRHLSRemuxCreate(pick, as[0], TRTXUserAgent(101), &okIdx, &why);
+                NSLog(@"[TubeReplacer] HD visionOS: local stream %@ in %.1fs (%@)", master ? @"ready" : @"failed", [NSDate timeIntervalSinceReferenceDate] - t0, master ?: why);
+                if (master) {
+                    // one entry per quality, each a playlist of that quality alone: the quality menu lists them and the player
+                    // stays on the picked one (with the whole set it dropped to a lower one while the first pieces were converted)
+                    NSMutableArray *out = [NSMutableArray array];
+                    NSString *base = [master stringByDeletingLastPathComponent];
+                    for (NSUInteger n = 0; n < [okIdx count]; n++)
+                        [out addObject:TRMuxedEntry(pick[[okIdx[n] unsignedIntegerValue]], as[0], [NSString stringWithFormat:@"%@/v%lu.m3u8", base, (unsigned long)n], 0)];
+                    return out;
+                }
+            }
+        }
+        return TRMuxedHDEx(videoID, j, TRTXUserAgent(101), NO);
+    } @catch (NSException *e) { NSLog(@"[TubeReplacer] HD visionOS: %@", e); }
+    return nil;
+}
+static void TRFetchHD(NSString *videoID, NSDictionary *primary, void (^done)(NSDictionary *hd)) {
+    // a minute or longer: the android HD links are refused after the first minute without a PO token, so only the
+    // visionOS route is tried; when that gives nothing, 360p
+    id len = [primary[@"videoDetails"] isKindOfClass:[NSDictionary class]] ? primary[@"videoDetails"][@"lengthSeconds"] : nil;
+    if ([len respondsToSelector:@selector(integerValue)] && [len integerValue] < 60 && TRAppHasHLS()) {
+        // short videos (and Shorts): the same local stream first; the older ways only when it gives nothing
+        [TRPlayerQueue() addOperationWithBlock:^{
+            NSArray *m = TRVisionOSHD(videoID);
+            if ([m count]) { NSLog(@"[TubeReplacer] HD: %@ (%lds) through the local stream", videoID, (long)[len integerValue]); done(@{ @"muxedFormats": m }); return; }
+            NSArray *mm = primary ? TRMuxedHD(videoID, primary) : nil;
+            if ([mm count]) { done(@{ @"muxedFormats": mm }); return; }
+            TRFetchHDFallback(videoID, primary, done);
+        }];
+        return;
+    }
+    if ([len respondsToSelector:@selector(integerValue)] && [len integerValue] >= 60) {
+        [TRPlayerQueue() addOperationWithBlock:^{
+            NSArray *m = TRVisionOSHD(videoID);
+            if ([m count]) { NSLog(@"[TubeReplacer] HD: %@ (%lds) in HD through visionOS", videoID, (long)[len integerValue]); done(@{ @"muxedFormats": m }); return; }
+            // TubeX's next source: the iOS client's own HLS stream list (+fetchMaster:client:)
+            if (TRAppHasHLS()) {
+                NSDictionary *ij = TRTXPlayer(videoID, 5);
+                NSString *hls = [TRJSONUtils stringFromJSON:ij keyPath:@"streamingData.hlsManifestUrl"];
+                if ([hls length]) {
+                    NSInteger code = 0;
+                    NSData *md = TRSyncGET(hls, TRTXUserAgent(5), nil, &code);
+                    NSString *ms = md ? [[[NSString alloc] initWithData:md encoding:NSUTF8StringEncoding] autorelease] : nil;
+                    NSLog(@"[TubeReplacer] HD: iOS HLS master http=%ld (%lu bytes)", (long)code, (unsigned long)[md length]);
+                    if (code == 200 && [ms hasPrefix:@"#EXTM3U"]) { done(@{ @"streamingData": @{ @"hlsManifestUrl": hls } }); return; }
+                }
+                NSString *web = TRWebHLSForVideo(videoID);
+                if (web) { done(@{ @"streamingData": @{ @"hlsManifestUrl": web } }); return; }
+            }
+            NSLog(@"[TubeReplacer] HD: %@ is %lds long and visionOS gave no HD, playing 360p", videoID, (long)[len integerValue]);
+            done(nil);
+        }];
+        return;
+    }
+    if (primary) {
+        [TRPlayerQueue() addOperationWithBlock:^{
+            NSArray *m = TRMuxedHD(videoID, primary);
+            if ([m count]) { done(@{ @"muxedFormats": m }); return; }
+            // the android links stop after about a minute: fetch the whole video through the web player's SABR instead (up to 20 min)
+            NSDictionary *se = TRSabrMuxEntry(videoID, primary);
+            if (se) { done(@{ @"muxedFormats": @[se] }); return; }
+            TRFetchHDFallback(videoID, primary, done);
+        }];
+        return;
+    }
+    TRFetchHDFallback(videoID, primary, done);
+}
+static void TRFetchHDFallback(NSString *videoID, NSDictionary *primary, void (^done)(NSDictionary *hd)) {
+    if (TRAppHasHLS()) {
+        // HLS first: its segments carry audio and video together (the separate adaptive streams played garbled or not at all)
+        [TRPlayerQueue() addOperationWithBlock:^{
+            NSString *hls = TRWebHLSForVideo(videoID);
+            if (hls) { done(@{ @"streamingData": @{ @"hlsManifestUrl": hls } }); return; }
+            NSLog(@"[TubeReplacer] HD: no web HLS for %@, keeping 360p", videoID);
+            done(nil);
+        }];
+        return;
+    }
+    NSArray *clients = @[[YoutubeClientType androidVrClient], [YoutubeClientType visionOSClient],
+                         [YoutubeClientType tvEmbeddedClient], [YoutubeClientType iosClient]];
+    TRTryHDClient(videoID, clients, 0, primary, nil, done);
+}
+
+static void TRTryHDClient(NSString *videoID, NSArray *clients, NSUInteger index, NSDictionary *candidate, NSString *ua, void (^done)(NSDictionary *hd)) {
+    void (^next)(void) = ^{
+        if (index >= [clients count]) {
+            if (!TRAppHasHLS()) { NSLog(@"[TubeReplacer] HD: no usable HD stream for %@", videoID); done(nil); return; }
+            [TRPlayerQueue() addOperationWithBlock:^{
+                NSString *hls = TRWebHLSForVideo(videoID);
+                done(hls ? @{ @"streamingData": @{ @"hlsManifestUrl": hls } } : nil);
+            }];
+            return;
+        }
+        YoutubeClientType *client = clients[index];
+        [NSURLConnection sendAsynchronousRequest:TRPlayerRequest(videoID, client) queue:TRPlayerQueue()
+                               completionHandler:^(NSURLResponse *resp, NSData *data, NSError *err) {
+            id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+            NSDictionary *json = [parsed isKindOfClass:[NSDictionary class]] ? parsed : nil;
+            NSString *st = [TRJSONUtils stringFromJSON:json keyPath:@"playabilityStatus.status"];
+            if (![st isEqualToString:@"OK"]) {
+                NSLog(@"[TubeReplacer] HD: client %lu not playable for %@ (%@)", (unsigned long)index, videoID,
+                      [TRJSONUtils stringFromJSON:json keyPath:@"playabilityStatus.reason"] ?: st ?: [err localizedDescription]);
+                TRTryHDClient(videoID, clients, index + 1, nil, nil, done);
+                return;
+            }
+            TRTryHDClient(videoID, clients, index, json, client.useragent ?: @"", done);
+        }];
+    };
+    // candidate == nil: fetch from this client; otherwise verify it
+    if (!candidate) { next(); return; }
+    NSArray *v = TRAdaptiveVideo(candidate), *a = TRAdaptiveAudio(candidate);
+    BOOL fromPrimary = (ua == nil);
+    void (^fail)(NSString *) = ^(NSString *why) {
+        NSLog(@"[TubeReplacer] HD: %@ (%@) for %@", why, fromPrimary ? @"primary" : [NSString stringWithFormat:@"client %lu", (unsigned long)index], videoID);
+        TRTryHDClient(videoID, clients, fromPrimary ? 0 : index + 1, nil, nil, done);
+    };
+    if (![v count] || ![a count] || [v[0][@"height"] intValue] <= 360) { fail(@"no HD adaptive streams"); return; }
+    TRProbeStream(v[0][@"url"], ua, ^(BOOL vok) {
+        if (!vok) { fail(@"video stream refused"); return; }
+        TRProbeStream(a[0][@"url"], ua, ^(BOOL aok) {
+            if (!aok) { fail(@"audio stream refused"); return; }
+            NSLog(@"[TubeReplacer] HD: %lux%@ ok for %@", (unsigned long)[v count], v[0][@"height"], videoID);
+            done(candidate);
+        });
+    });
+}
+
+// For innertube.x (apps that parse the player JSON themselves): the HD streams as JSON dictionaries, or nil.
+BOOL TRHDOnlyMode(void) { return TRHDOnly(); }
+void TRFetchHDFormatsJSON(NSString *videoID, NSDictionary *primary, void (^done)(NSArray *adaptive, NSString *hls)) {
+    if (!TRHDEnabled()) { done(nil, nil); return; }
+    TRFetchHD(videoID, primary, ^(NSDictionary *hd) {
+        if (!hd) { done(nil, nil); return; }
+        if (hd[@"muxedFormats"]) {
+            NSMutableArray *ms = [NSMutableArray array];
+            for (NSDictionary *f in hd[@"muxedFormats"]) { NSMutableDictionary *m = [NSMutableDictionary dictionaryWithDictionary:f]; m[@"muxed"] = @YES; [ms addObject:m]; }
+            done(ms, nil); return;
+        }
+        if (TRHLSURL(hd)) { done(nil, TRHLSURL(hd)); return; }
+        NSMutableArray *out = [NSMutableArray array];
+        NSMutableSet *heights = [NSMutableSet set];
+        NSArray *all = [[TRAdaptiveVideo(hd) arrayByAddingObjectsFromArray:TRAdaptiveAudio(hd)] copy];
+        for (NSDictionary *f in all) {
+            BOOL isVideo = [f[@"mimeType"] hasPrefix:@"video/"];
+            if (isVideo) { if ([heights containsObject:f[@"height"]]) continue; [heights addObject:f[@"height"]]; }
+            NSMutableDictionary *m = [NSMutableDictionary dictionaryWithDictionary:f];
+            for (NSString *k in @[@"initRange", @"indexRange"]) {
+                NSDictionary *r = f[k];
+                m[k] = @{ @"start": @([r[@"start"] longLongValue]), @"end": @([r[@"end"] longLongValue]) };
+            }
+            m[@"quality"] = isVideo ? TRQualityName([f[@"height"] intValue]) : @"medium";
+            [out addObject:m];
+        }
+        [all release];
+        done([out count] > 1 ? out : nil, nil);
+    });
+}
+
+static id TRMakePlayerResponse(NSString *videoID, NSDictionary *json, NSURL *overrideStream, NSDictionary *hdJSON) {
+    id response = TRPBBuilder(@"YTIPlayerResponse");
+    if (!response) return nil;
+
+    // playability: status 0 == OK (YTIPlayabilityStatus -isPlayable is status == 0)
+    id status = TRPBBuilder(@"YTIPlayabilityStatus");
+    TRPBSetInt(status, @"status", 0);
+    TRPBSetObject(response, @"playabilityStatus", TRPBBuild(status));
+
+    // video details
+    id details = TRPBBuilder(@"YTIVideoDetails");
+    TRPBSetObject(details, @"videoId", videoID);
+    NSString *title = [TRJSONUtils stringFromJSON:json keyPath:@"videoDetails.title"];
+    TRPBSetObject(details, @"title", title ?: @"");
+    NSDictionary *vd = [json[@"videoDetails"] isKindOfClass:[NSDictionary class]] ? json[@"videoDetails"] : nil;
+    TRPBSetUInt64(details, @"lengthSeconds", (unsigned long long)[vd[@"lengthSeconds"] longLongValue]);
+    TRPBSetBool(details, @"isLive", [vd[@"isLive"] boolValue]);
+    TRPBSetObject(response, @"videoDetails", TRPBBuild(details));
+
+    // streaming data
+    id streaming = TRPBBuilder(@"YTIStreamingData");
+    NSMutableArray *formats = [NSMutableArray array];
+    if (overrideStream) {
+        id f = TRMakeFormatStream([overrideStream absoluteString],
+                                  @"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", 18, 0, 640, 360, 0, @"medium");
+        if (f) [formats addObject:f];
+    } else {
+        for (NSDictionary *f in TRMuxedFormats(json)) {
+            id fs = TRMakeFormatStream(f[@"url"], f[@"mimeType"], [f[@"itag"] intValue], [f[@"bitrate"] intValue],
+                                       [f[@"width"] intValue], [f[@"height"] intValue],
+                                       [f[@"contentLength"] longLongValue], f[@"quality"] ?: @"medium");
+            if (fs) [formats addObject:fs];
+        }
+    }
+    BOOL muxApplied = NO;
+    NSArray *mfs = [hdJSON[@"muxedFormats"] isKindOfClass:[NSArray class]] ? hdJSON[@"muxedFormats"] : nil;
+    if ([mfs count] && [formats count]) {
+        NSUInteger at = 0;
+        for (NSDictionary *mf in mfs) {
+            id fs = TRMakeFormatStream(mf[@"url"], mf[@"mimeType"], [mf[@"itag"] intValue], [mf[@"bitrate"] intValue], [mf[@"width"] intValue],
+                                       [mf[@"height"] intValue], [mf[@"contentLength"] longLongValue], mf[@"quality"]);
+            if (fs) { [formats insertObject:fs atIndex:at++]; muxApplied = YES; }
+        }
+    }
+    BOOL hdApplied = NO; // the apps take the muxed 360p stream whenever it is listed, so HD replaces it
+    if (![formats count]) TRPBSetObject(streaming, @"hlsManifestUrl", TRHLSURL(json));
+    NSString *hdHLS = hdJSON ? TRHLSURL(hdJSON) : nil;
+    BOOL hlsApplied = NO;
+    if (hdHLS && [formats count]) { TRPBSetObject(streaming, @"hlsManifestUrl", hdHLS); hdApplied = YES; hlsApplied = YES; }
+    if (hdJSON && !hdHLS && [formats count]) {
+        // HD: separate H.264 video + AAC audio, merged by the app (MLMergedStreamHTTPResponse); the muxed 360p stays as the fallback
+        NSMutableArray *adaptive = [NSMutableArray array];
+        NSMutableSet *heights = [NSMutableSet set];
+        for (NSDictionary *f in TRAdaptiveVideo(hdJSON)) {
+            if ([heights containsObject:f[@"height"]]) continue;
+            [heights addObject:f[@"height"]];
+            int h = [f[@"height"] intValue];
+            id fs = TRMakeFormatStreamEx(f[@"url"], f[@"mimeType"], [f[@"itag"] intValue], [f[@"bitrate"] intValue],
+                                         [f[@"width"] intValue], h, [f[@"contentLength"] longLongValue], TRQualityName(h),
+                                         f[@"initRange"], f[@"indexRange"]);
+            if (fs) [adaptive addObject:fs];
+        }
+        for (NSDictionary *f in TRAdaptiveAudio(hdJSON)) {
+            id fs = TRMakeFormatStreamEx(f[@"url"], f[@"mimeType"], [f[@"itag"] intValue], [f[@"bitrate"] intValue],
+                                         0, 0, [f[@"contentLength"] longLongValue], @"medium", f[@"initRange"], f[@"indexRange"]);
+            if (fs) [adaptive addObject:fs];
+        }
+        id aarr = [adaptive count] > 1 ? TRPBObjectArray(adaptive) : nil;
+        if (aarr) { TRPBSetObject(streaming, @"adaptiveFormatsArray", aarr); hdApplied = YES; }
+    }
+    if (muxApplied) hdApplied = YES;
+    if (!(hdApplied && !muxApplied && (hlsApplied || TRHDOnly()))) { id arr = TRPBObjectArray(formats); if (arr) TRPBSetObject(streaming, @"formatsArray", arr); }
+    NSLog(@"[TubeReplacer] player response for %@: %@", videoID, hdApplied ? (TRHDOnly() ? @"HD only" : @"HD + 360p muxed") : @"360p muxed");
+    TRPBSetObject(response, @"streamingData", TRPBBuild(streaming));
+
+    // captions: remember the tracks (captions.x answers the app's track-list request from
+    // this) and advertise captions so the subtitles button appears.
+    NSArray *captionTracks = [TRJSONUtils arrayFromJSON:json keyPath:@"captions.playerCaptionsTracklistRenderer.captionTracks"];
+    TRCacheCaptionTracks(videoID, captionTracks);
+    if (TRHasCaptionTracks(videoID)) {
+        id renderer = TRPBBuilder(@"YTIPlayerCaptionsRenderer");
+        TRPBSetObject(renderer, @"baseUrl", TRCaptionBaseURL(videoID));
+        id supported = TRPBBuilder(@"YTICaptionsSupportedRenderers");
+        TRPBSetObject(supported, @"playerCaptionsRenderer", TRPBBuild(renderer));
+        TRPBSetObject(response, @"captions", TRPBBuild(supported));
+    }
+
+    return TRPBBuild(response);
+}
+
+#pragma mark - Hook
+
+%hook YTPlayerService
+
+- (void)makePlayerRequestWithVideoID:(NSString *)videoID responseBlock:(id)responseBlock errorBlock:(id)errorBlock {
+    if (![videoID length]) { %orig; return; }
+
+    NSDictionary *prefs = TRPlayerPrefs();
+    NSString *type = prefs[@"StreamType"];
+    NSURL *override = nil;
+    if ([type isEqualToString:@"tuberepair"]) {
+        override = [NSURL URLWithString:[@"https://tuberepair.uptimetrackers.com/getvideo/" stringByAppendingString:videoID]];
+    } else if ([type isEqualToString:@"custom"] && [prefs[@"CustomStreamURL"] length]) {
+        override = [NSURL URLWithString:[prefs[@"CustomStreamURL"] stringByReplacingOccurrencesOfString:@"%v" withString:videoID]];
+    }
+
+    id responseCopy = [responseBlock copy];
+    id errorCopy = [errorBlock copy];
+    id service = [self retain];
+
+    void (^deliver)(NSDictionary *, NSString *, NSDictionary *) = ^(NSDictionary *json, NSString *failure, NSDictionary *hd) {
+        @try {
+            if (!json && !override) {
+                NSError *error = [NSError errorWithDomain:@"TubeReplacer" code:100
+                                                 userInfo:@{NSLocalizedDescriptionKey: failure ?: @"Unable to load this video."}];
+                TRDeliverError(service, errorCopy, error);
+            } else {
+                id response = TRMakePlayerResponse(videoID, json, override, hd);
+                if (response) {
+                    TRDeliverResponse(service, responseCopy, response);
+                } else {
+                    NSError *error = [NSError errorWithDomain:@"TubeReplacer" code:101
+                                                     userInfo:@{NSLocalizedDescriptionKey: @"Unable to build the player response."}];
+                    TRDeliverError(service, errorCopy, error);
+                }
+            }
+        } @catch (NSException *e) {
+            NSLog(@"[TubeReplacer] failed to deliver player response: %@", e);
+            NSError *error = [NSError errorWithDomain:@"TubeReplacer" code:102
+                                             userInfo:@{NSLocalizedDescriptionKey: [e reason] ?: @"Playback error."}];
+            TRDeliverError(service, errorCopy, error);
+        }
+        [responseCopy release];
+        [errorCopy release];
+        [service release];
+    };
+    TRPlayerFetchDone done = ^(NSDictionary *json, NSString *failure) {
+        if (json && !override && TRHDEnabled()) {
+            TRFetchHD(videoID, json, ^(NSDictionary *hd) { deliver(json, failure, hd); });
+        } else deliver(json, failure, nil);
+    };
+
+    if (override) {
+        // The stream URL is already known; still try to fetch metadata (length) but don't depend on it.
+        TRFetchPlayer(videoID, TRClientsForPreference(nil), 0, nil, ^(NSDictionary *json, NSString *failure) {
+            done(json, failure);
+        });
+    } else {
+        TRFetchPlayer(videoID, TRClientsForPreference(type), 0, nil, done);
+    }
+}
+
+%end

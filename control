@@ -1,0 +1,13 @@
+Package: dev.preloading.tubereplacer
+Name: TubeReplacer+
+Version: 2.0.486
+Architecture: iphoneos-arm
+Description: A fix for YouTube with sign-in. Icon by aidenlovesstuff, original author is preloading
+Maintainer: Preloading <me@preloading.dev>
+Author: memeguyonyt
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000), preferenceloader, firmware (>= 5.0), firmware (<< 15.0)
+Conflicts: bag.xml.tuberepair
+Homepage: https://cydia.preloading.dev/depictions/tubereplacer/1.0/
+Depiction: https://cydia.preloading.dev/depictions/tubereplacer/1.0/
+Icon: file:///Library/PreferenceBundles/TubeReplacerPrefs.bundle/icon@full.png

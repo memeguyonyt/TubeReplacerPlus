@@ -1,0 +1,4 @@
+#!/bin/sh
+# apps that play the local stream over http need the ATS exception in their Info.plist (iOS 9+)
+[ -x /usr/bin/trc-ats ] && /usr/bin/trc-ats || true
+exit 0
