@@ -4,16 +4,16 @@
 
 </div>
 
-###### it's like tuberepair but i replaced the whole backend of the app, instead of the server
+###### a mod of tubereplacer with v2.1.0 to v19 support, and working hd, preloading made the original tweak
 
 ## Is this vibecoded?
 Yes.
 
 ## What is this?
-This is a cydia tweak that fixes the google youtube app, versions 1.0.0-v19, in a form where it does not rely on a backend server. This allows for such luxuries as signin.
+This is a mod of TubeReplacer by Preloading, with YouTube v2.1.0 to v19.xx.x support and classic YouTube support, all with signin.
 
 ## Versions
-Should work on iOS 5-iOS 14. , it should work on 1.0.0-v19, though some new features added in those versions may not work. If anything in this category is wrong, leave a github issue or contact me.
+Should work on iOS 5-iOS 14., it should work on 1.0.0-v19.xx.x, though some features in certain versions may not work. If anything is wrong or broken, leave a github issue or contact me.
 
 ## What doesn't work
 - Purchases (bruh)
@@ -25,3 +25,4 @@ Should work on iOS 5-iOS 14. , it should work on 1.0.0-v19, though some new feat
 There are a few ways you can contact me
 - Send in a github issue.
 - Make a post on reddit or smth. I read it sometimes.
+- DM memeguyonyt123 on Discord.
