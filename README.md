@@ -6,6 +6,9 @@
 
 ###### it's like tuberepair but i replaced the whole backend of the app, instead of the server
 
+## Is this vibecoded?
+Yes.
+
 ## What is this?
 This is a cydia tweak that fixes the google youtube app, versions 1.0.0-v19, in a form where it does not rely on a backend server. This allows for such luxuries as signin.
 
