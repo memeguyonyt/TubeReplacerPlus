@@ -1,4 +1,4 @@
-TARGET := iphone:clang:latest:5.0
+TARGET := iphone:clang:latest:4.3
 # INSTALL_TARGET_PROCESSES = YouTube
 ARCHS := armv7 arm64
 
@@ -13,7 +13,7 @@ COMMON = $(THEOS_PROJECT_DIR)/common
 LIB_DIR = $(THEOS_PROJECT_DIR)/lib
 COMMON_GOOGLE = $(THEOS_PROJECT_DIR)/common-google
 
-TubeReplacerGoogle_FILES = polyfill.x \
+TubeReplacerGoogle_FILES = ios4polyfill.m polyfill.x \
 	keychainfallback.x \
 	signout.x \
 	v13fixes.x \
@@ -70,7 +70,7 @@ TubeReplacerGoogle_FILES = polyfill.x \
 	$(shell find $(LIB_DIR)/cocoahttpserver -type f -name '*.m') \
 	$(COMMON)/Protobuf.m $(COMMON)/YoutubeClientType.m general.m ../base64/NSData+Base64.m ../base64/NSString+Base64.m
 	
-TubeReplacerGoogle_CFLAGS = -fno-objc-arc -ITranslators -DGOOGLE_APP=1
+TubeReplacerGoogle_CFLAGS = -fno-objc-arc -include $(THEOS_PROJECT_DIR)/googleapp/ios4compat.h -ITranslators -DGOOGLE_APP=1 -DTR_BUILD=\"$(shell sed -n 's/^Version: //p' $(THEOS_PROJECT_DIR)/control)\"
 # TubeReplacerGoogle_LDFLAGS = ../lib/libtree-sitter.a
 # TubeReplacerGoogle_LDFLAGS = ../lib/libposixshim.a
 TubeReplacerGoogle_OBJCFLAGS += -I$(LIB_DIR)/protobuf

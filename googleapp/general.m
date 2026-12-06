@@ -190,3 +190,11 @@ void TRLogf(NSString *format, ...) {
     } @catch (NSException *e) {}
     [msg release];
 }
+
+NSString *URLDecode(NSString *string) {
+    if (!string) return nil;
+    // percent escapes are UTF-8 bytes: decode them as such (the upstream version decoded each byte as one character)
+    NSString *spaced = [string stringByReplacingOccurrencesOfString:@"+" withString:@" "];
+    NSString *r = [spaced stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+    return r ?: spaced;
+}

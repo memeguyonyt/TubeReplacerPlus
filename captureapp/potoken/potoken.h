@@ -5,6 +5,7 @@
 // Huge props to https://github.com/LuanRT/BgUtils as a reference to this :D
 @interface TRPOTokenSolver : NSObject <UIWebViewDelegate>
 @property (nonatomic, strong) UIWebView *webView;
+@property (nonatomic, strong) NSString *userAgent; // the webview's own user agent (upstream d93ef8d)
 
 // for solving integrety token
 @property (nonatomic, strong) NSString *messageId;

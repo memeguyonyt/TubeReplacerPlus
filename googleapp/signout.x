@@ -269,7 +269,7 @@ static void TRForgetNow(id ident, const char *why) {
 -(void)didTapSignOut { NSLog(@"[TubeReplacer] sign-out: gaming account sign out tapped"); TRClearAccountState(); %orig; }
 %end
 
-%ctor { NSLog(@"[TubeReplacer] 2.0.485 loaded (sign-out hooks)"); }
+%ctor { NSLog(@"[TubeReplacer] %s loaded (sign-out hooks)", TR_BUILD); }
 
 // 11.x: the help / support content downloader throws on the answer of the (dead) support server and takes the app down
 %hook GHKSupportContentService

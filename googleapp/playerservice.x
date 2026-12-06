@@ -163,7 +163,7 @@ static BOOL TRUsesOverride(NSString *type) { return [type isEqualToString:@"tube
 
 static void TRProxyFormats(NSMutableDictionary *json, NSString *videoID, YoutubeClientType *client, BOOL signedIn) {
     NSString *ptype = TRPlayerPrefs()[@"StreamType"];
-    NSLog(@"[TubeReplacer] player %@: %@ StreamType=%@ proxy=%@", @"2.0.485", videoID, ptype ?: @"(default)", TRUsesOverride(ptype) ? @"off (custom server)" : @"on");
+    NSLog(@"[TubeReplacer] player %@: %@ StreamType=%@ proxy=%@", @TR_BUILD, videoID, ptype ?: @"(default)", TRUsesOverride(ptype) ? @"off (custom server)" : @"on");
     if (TRUsesOverride(ptype)) return;
     for (NSMutableDictionary *f in TRMuxedFormats(json)) {
         if (![f isKindOfClass:[NSMutableDictionary class]]) continue;
@@ -255,6 +255,7 @@ static void TRFetchPlayerEx(NSString *videoID, NSArray *clients, NSUInteger inde
 }
 
 static void TRFetchPlayerJSONOnce(NSString *videoID, void (^done)(NSDictionary *json, NSString *failure));
+static NSDictionary *TRBotCheckFallback(NSString *videoID);
 // Exposed for innertube.x: fetch player JSON trying the plain-URL clients in turn.
 // YouTube refuses some requests at random ("Sign in to confirm you're not a bot"); the same video plays a moment later,
 // so a round where every client failed is tried again (twice) before the app is told it failed.
@@ -291,6 +292,14 @@ static void TRFetchPlayerJSONOnce(NSString *videoID, void (^done)(NSDictionary *
             // age / content gated videos (an end card or link can lead to one): retry as the signed-in account
             TRFetchPlayerEx(videoID, @[[YoutubeClientType androidClient], [YoutubeClientType androidVrClient]], 0, nil, YES, ^(NSDictionary *sj, NSString *sf) {
                 NSLog(@"[TubeReplacer] player: signed-in retry for %@: %@", videoID, sj ? @"playable" : (sf ?: @"failed"));
+                if (!sj && [failure rangeOfString:@"bot"].location != NSNotFound) {
+                    // the bot check: the same request with a visitor id, and through the apps' own API host
+                    [TRPlayerQueue() addOperationWithBlock:^{
+                        NSDictionary *vj = TRBotCheckFallback(videoID);
+                        done(vj, vj ? nil : failure);
+                    }];
+                    return;
+                }
                 done(sj, sj ? nil : (failure ?: sf));
             });
             return;
@@ -886,13 +895,16 @@ static NSString *TRTXUserAgent(int c) {
     }
 }
 static NSString *gTRTXVisitor = nil;
-static NSDictionary *TRTXCall(NSString *endpoint, NSDictionary *body, int c) {
+static NSDictionary *TRTXCallHost(NSString *endpoint, NSDictionary *body, int c, NSString *host);
+static NSDictionary *TRTXCall(NSString *endpoint, NSDictionary *body, int c) { return TRTXCallHost(endpoint, body, c, nil); }
+// host: nil = www.youtube.com; "youtubei.googleapis.com" is the apps' own API host
+static NSDictionary *TRTXCallHost(NSString *endpoint, NSDictionary *body, int c, NSString *host) {
     NSMutableDictionary *client = [[TRTXClient(c) mutableCopy] autorelease];
     NSString *vd = nil; @synchronized ([TRJSONUtils class]) { vd = [[gTRTXVisitor retain] autorelease]; }
     if ([vd length]) client[@"visitorData"] = vd;
     NSMutableDictionary *b = [NSMutableDictionary dictionaryWithDictionary:body ?: @{}];
     b[@"context"] = @{ @"client": client };
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"%@%@?prettyPrint=false", @"https://www.youtube.com/youtubei/v1/", endpoint]]
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"https://%@/youtubei/v1/%@?prettyPrint=false", host ?: @"www.youtube.com", endpoint]]
                                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20.0];
     [req setHTTPMethod:@"POST"];
     [req setHTTPBody:[NSJSONSerialization dataWithJSONObject:b options:0 error:nil]];
@@ -926,6 +938,56 @@ static NSDictionary *TRTXPlayer(NSString *videoID, int c) {
           [TRJSONUtils stringFromJSON:j keyPath:@"playabilityStatus.status"] ?: @"no answer", [TRJSONUtils stringFromJSON:j keyPath:@"playabilityStatus.reason"] ?: @"-",
           (unsigned long)[[TRJSONUtils arrayFromJSON:j keyPath:@"streamingData.adaptiveFormats"] count], [TRJSONUtils stringFromJSON:j keyPath:@"streamingData.hlsManifestUrl"] ? @"yes" : @"no");
     return j;
+}
+
+// "Sign in to confirm you're not a bot" for every client (seen on iOS 4.3, whose old TLS handshake looks unlike any
+// current client): ask again with a visitor id first, as each client, on www.youtube.com and on youtubei.googleapis.com
+static NSDictionary *TRBotCheckFallback(NSString *videoID) {
+    @synchronized ([TRJSONUtils class]) { [gTRTXVisitor release]; gTRTXVisitor = nil; }
+    TRTXEnsureVisitor();
+    for (NSString *host in @[@"youtubei.googleapis.com", @"www.youtube.com"]) {
+        for (NSNumber *cn in @[@3, @5, @101, @7]) {
+            int c = [cn intValue];
+            NSDictionary *j = TRTXCallHost(@"player", @{ @"videoId": videoID, @"contentCheckOk": @YES, @"racyCheckOk": @YES }, c, host);
+            NSString *st = [TRJSONUtils stringFromJSON:j keyPath:@"playabilityStatus.status"];
+            NSLog(@"[TubeReplacer] player bot-check fallback %@ client %d on %@: %@ (%@)", videoID, c, host, st ?: @"no answer",
+                  [TRJSONUtils stringFromJSON:j keyPath:@"playabilityStatus.reason"] ?: @"-");
+            if (j && TRPlayable(j)) {
+                NSMutableDictionary *m = [NSMutableDictionary dictionaryWithDictionary:j];
+                id sd = j[@"streamingData"];
+                if ([sd isKindOfClass:[NSDictionary class]]) {
+                    // the proxy rewrites the stream links in place: a mutable copy all the way down
+                    NSData *raw = [NSJSONSerialization dataWithJSONObject:sd options:0 error:nil];
+                    id msd = raw ? [NSJSONSerialization JSONObjectWithData:raw options:NSJSONReadingMutableContainers error:nil] : nil;
+                    if (msd) m[@"streamingData"] = msd;
+                }
+                YoutubeClientType *ct = c == 3 ? [YoutubeClientType androidClient] : c == 5 ? [YoutubeClientType iosClient] : c == 101 ? [YoutubeClientType visionOSClient] : [YoutubeClientType tvEmbeddedClient];
+                ct.useragent = TRTXUserAgent(c);
+                TRProxyFormats(m, videoID, ct, NO);
+                return m;
+            }
+        }
+    }
+    return nil;
+}
+
+// For the 1.x - 2.1 apps (getvideo.x): YouTube's own HLS stream list, the quick way to HD (playback starts at once, no
+// local stream to prepare): the iOS client's master playlist, else the web one. nil when HD is off or there is none.
+// Synchronous: call it off the main thread.
+NSString *TRFetchFastHLS(NSString *videoID) {
+    if (!TRHDEnabled() || ![videoID length]) return nil;
+    NSDictionary *ij = TRTXPlayer(videoID, 5);
+    NSString *hls = [TRJSONUtils stringFromJSON:ij keyPath:@"streamingData.hlsManifestUrl"];
+    if ([hls length]) {
+        NSInteger code = 0;
+        NSData *md = TRSyncGET(hls, TRTXUserAgent(5), nil, &code);
+        NSString *ms = md ? [[[NSString alloc] initWithData:md encoding:NSUTF8StringEncoding] autorelease] : nil;
+        NSLog(@"[TubeReplacer] fast HLS %@: iOS master http=%ld (%lu bytes)", videoID, (long)code, (unsigned long)[md length]);
+        if (code == 200 && [ms hasPrefix:@"#EXTM3U"]) return hls;
+    } else NSLog(@"[TubeReplacer] fast HLS %@: iOS client gave no HLS (%@)", videoID, [TRJSONUtils stringFromJSON:ij keyPath:@"playabilityStatus.status"] ?: @"no answer");
+    NSString *web = TRWebHLSForVideo(videoID);
+    NSLog(@"[TubeReplacer] fast HLS %@: web %@", videoID, web ? @"ok" : @"none");
+    return web;
 }
 
 // caption tracks for the apps that list them (14.x+): the visionOS / iOS answers carry the list when the web one has none
@@ -978,7 +1040,7 @@ static NSArray *TRVisionOSHD(NSString *videoID) {
                     // one entry per quality, each a playlist of that quality alone: the quality menu lists them and the player
                     // stays on the picked one (with the whole set it dropped to a lower one while the first pieces were converted)
                     NSMutableArray *out = [NSMutableArray array];
-                    NSString *base = [master stringByDeletingLastPathComponent];
+                    NSString *base = [master substringToIndex:[master rangeOfString:@"/" options:NSBackwardsSearch].location]; // (stringByDeletingLastPathComponent turns http:// into http:/)
                     for (NSUInteger n = 0; n < [okIdx count]; n++)
                         [out addObject:TRMuxedEntry(pick[[okIdx[n] unsignedIntegerValue]], as[0], [NSString stringWithFormat:@"%@/v%lu.m3u8", base, (unsigned long)n], 0)];
                     return out;

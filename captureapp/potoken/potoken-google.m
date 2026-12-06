@@ -23,6 +23,8 @@
     [request setValue:@"application/json" forHTTPHeaderField:@"content-type"];
     [request setValue:@"AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw" forHTTPHeaderField:@"x-goog-api-key"];
     [request setValue:@"grpc-web-javascript/0.1" forHTTPHeaderField:@"x-user-agent"];
+    // upstream 0fea3f7 + d93ef8d: send the botguard webview's real user agent as OV-User-Agent
+    [request setValue:([self.userAgent length] ? self.userAgent : @"grpc-web-javascript/0.1") forHTTPHeaderField:@"OV-User-Agent"];
 
     // GTMHTTPFetcher *fetcher = [NSClassFromString(@"GTMHTTPFetcher") fetcherWithRequest:request];
     // [fetcher setAuthorizer:auth];

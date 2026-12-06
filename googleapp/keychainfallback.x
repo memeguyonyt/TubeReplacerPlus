@@ -83,9 +83,9 @@ static OSStatus KCAdd(CFDictionaryRef attrs, CFTypeRef *result, OSStatus (^real)
         if (a[(id)kSecValueData]) KCMirrorStore(a);
         // 14.x writes the identity with a plain add: an item left by an earlier attempt must be replaced, or the sign-in is dropped
         NSMutableDictionary *q = [NSMutableDictionary dictionary];
-        for (id k in @[ (id)kSecClass, (id)kSecAttrService, (id)kSecAttrAccount, (id)kSecAttrAccessGroup, (id)kSecAttrGeneric, (id)kSecAttrSynchronizable ]) if (((NSDictionary *)attrs)[k]) q[k] = ((NSDictionary *)attrs)[k];
+        for (id k in @[ (id)kSecClass, (id)kSecAttrService, (id)kSecAttrAccount, (id)kSecAttrAccessGroup, (id)kSecAttrGeneric, (id)(&kSecAttrSynchronizable ? kSecAttrSynchronizable : kSecAttrService) ]) if (((NSDictionary *)attrs)[k]) q[k] = ((NSDictionary *)attrs)[k];
         NSMutableDictionary *u = [NSMutableDictionary dictionaryWithDictionary:(NSDictionary *)attrs];
-        for (id k in @[ (id)kSecClass, (id)kSecAttrAccessGroup, (id)kSecAttrSynchronizable, (id)kSecReturnData, (id)kSecReturnAttributes, (id)kSecReturnRef, (id)kSecReturnPersistentRef ]) [u removeObjectForKey:k];
+        for (id k in @[ (id)kSecClass, (id)kSecAttrAccessGroup, (id)(&kSecAttrSynchronizable ? kSecAttrSynchronizable : kSecReturnData), (id)kSecReturnData, (id)kSecReturnAttributes, (id)kSecReturnRef, (id)kSecReturnPersistentRef ]) [u removeObjectForKey:k];
         OSStatus ur = SecItemUpdate((CFDictionaryRef)q, (CFDictionaryRef)u);
         NSLog(@"[TubeReplacer] keychain fallback: duplicate (%@ / %@), update -> %d", q[(id)kSecAttrService], q[(id)kSecAttrAccount], (int)ur);
         if (ur != errSecSuccess) {

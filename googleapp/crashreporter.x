@@ -4,6 +4,7 @@
 #import "general.h"
 #import <execinfo.h>
 #import <mach-o/dyld.h>
+#import <objc/message.h>
 
 @interface SomeProtobufClassIDontWantToRE
 
@@ -38,57 +39,60 @@
 
 @end
 
+// Crash reports and feedback stay on the device: nothing is sent to anyone's server (not Google's, not the
+// tweak author's). The report is saved as a readable text file (plus the raw report) in the app's Documents folder,
+// next to TubeReplacer.log, where it can be read or shared by hand.
+static NSString *TRCrashDir(void) {
+    NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *base = [docs count] ? docs[0] : NSTemporaryDirectory();
+    NSString *dir = [base stringByAppendingPathComponent:@"TubeReplacer crash reports"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+static id TRCrashGet(id obj, NSString *sel) {
+    SEL s = NSSelectorFromString(sel);
+    return [obj respondsToSelector:s] ? [obj performSelector:s] : nil;
+}
+
 %hook GIPFeedback
 
 + (void)submitFeedbackWithCollectedData:(GIPFeedbackCollectedData *)collectedData
 {
     GIPCrashReportData *crashReport = [collectedData crashReport];
+    NSDateFormatter *f = [[[NSDateFormatter alloc] init] autorelease];
+    [f setLocale:[[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"] autorelease]];
+    [f setDateFormat:@"yyyy-MM-dd HH-mm-ss"];
+    NSString *stamp = [f stringFromDate:[NSDate date]];
+    NSString *dir = TRCrashDir();
 
-    NSURL *url = [NSURL URLWithString:
-        @"http://preloading.dev/tweaks/tubereplacer/crashreports.php"];
+    NSMutableString *txt = [NSMutableString string];
+    [txt appendFormat:@"TubeReplacer %@ - YouTube %@ - iOS %@\n", TRPackageVersion(@"dev.memeguyonyt.tubereplacerplus"), version(), [[UIDevice currentDevice] systemVersion]];
+    @try {
+        if (crashReport) {
+            [txt appendFormat:@"Crash date: %@\n", TRCrashGet(crashReport, @"crashDate")];
+            NSException *ex = TRCrashGet(crashReport, @"exception");
+            if (ex) [txt appendFormat:@"Exception: %@: %@\n", [ex name], [ex reason]];
+            if ([(id)crashReport respondsToSelector:@selector(signal)])
+                [txt appendFormat:@"Signal: %d\n", ((int (*)(id, SEL))objc_msgSend)(crashReport, @selector(signal))];
+            NSArray *stack = TRCrashGet(crashReport, @"callStack");
+            if ([stack count]) [txt appendFormat:@"\nCall stack:\n%@\n", [stack componentsJoinedByString:@"\n"]];
+            NSArray *logs = TRCrashGet(crashReport, @"logs");
+            if ([logs count]) [txt appendFormat:@"\nLogs:\n%@\n", [logs componentsJoinedByString:@"\n"]];
+        } else {
+            [txt appendString:@"(feedback without a crash report)\n"];
+        }
+    } @catch (NSException *e) { [txt appendFormat:@"(could not read the report: %@)\n", e]; }
+    NSString *txtPath = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"crash %@.txt", stamp]];
+    BOOL ok = [txt writeToFile:txtPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    @try {
+        NSData *raw = [[collectedData exportAsProto] data];
+        if (raw) [raw writeToFile:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"crash %@.pb", stamp]] atomically:YES];
+    } @catch (NSException *e) {}
+    NSLog(@"[TubeReplacer] crash report saved on the device (not sent): %@ (%@)", txtPath, ok ? @"ok" : @"could not write");
 
-    NSMutableURLRequest *request =
-        [NSMutableURLRequest requestWithURL:url];
+    [%c(GIPToast) showToast:ok ? @"Report saved on this device (not sent)" : @"Report not sent" forDuration:3.0];
+    if ([(id)crashReport respondsToSelector:@selector(setReportStatus:)]) [crashReport setReportStatus:1]; // handled: the app stops offering to send it
 
-    [request setValue:@"application/x-protobuf"
-        forHTTPHeaderField:@"Content-Type"];
-        
-    GTMHTTPFetcher *fetcher =
-        [%c(GTMHTTPFetcher) fetcherWithRequest:request];
-
-    NSData *postData = [[collectedData exportAsProto] data];
-
-    // patching the protobuf to add some extra info about tubereplacer
-    ProtobufEncoder *pb = [[ProtobufEncoder alloc] initWithExistingData:postData];
-
-    [pb writeMessageField:5 usingBlock:^(ProtobufEncoder *tbSpecific) {
-        [tbSpecific writeStringField:1 string:TRPackageVersion(@"dev.preloading.tubereplacer")];
-    }];
-
-    [fetcher setPostData:[[pb dataRepresentation] retain]];
-
-    if ([self hasInternetConnection]) {
-        NSString *message =
-            [%c(GIPFeedbackLocalizedString) sendMessageString];
-        [%c(GIPToast) showToast:message forDuration:3.0];
-    } else {
-        NSString *message =
-            [%c(GIPFeedbackLocalizedString) sendMessageLaterString];
-        [%c(GIPToast) showToast:message forDuration:3.0];
-
-        [crashReport setReportStatus:0];
-    }
-
-    [fetcher beginFetchWithCompletionHandler:
-     ^(NSData *data, NSError *error) {
-         if (error) {
-             [crashReport setReportStatus:2];   // failed
-         } else {
-             [crashReport setReportStatus:1];   // success
-         }
-     }];
-
-    // Post notification
     [[NSNotificationCenter defaultCenter]
         postNotificationName:@"kGIPFeedbackDidSubmitFeedbackNotification"
                       object:self];

@@ -2,6 +2,7 @@
 #include "general.h"
 #import "sys/utsname.h"
 #import <objc/runtime.h>
+#import "common/challengesolver/TRChallengeSolverPolyfillProtocol.h"
 
 @interface NSURLConnection(YouTube)
 
@@ -54,7 +55,7 @@ static void analytics() {
                                                         encoding:NSUTF8StringEncoding
                                                             error:&readError];
 
-        NSString *currentVersion = TRPackageVersion(@"dev.preloading.tubereplacer");
+        NSString *currentVersion = TRPackageVersion(@"dev.memeguyonyt.tubereplacerplus");
         BOOL was_updated = NO;
         if (fileContent) {
             if ([currentVersion isEqualToString:fileContent]) {
@@ -303,3 +304,7 @@ static void compat_check() {
     return orig;
 }
 %end
+%ctor {
+    // the accounts sign-in page loads its botguard frame (/_/bscframe) too: serve the polyfilled copy from launch (upstream 6b3b27d)
+    [NSURLProtocol registerClass:[TRChallengeSolverPolyfillProtocol class]];
+}

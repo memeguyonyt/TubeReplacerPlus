@@ -105,6 +105,16 @@ static id TRRelatedRef(NSString *videoId) {
     
     NSMutableArray *ytStreams = [NSMutableArray array];
     NSDictionary *preferences = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/dev.preloading.tubereplacer.preferences.plist"];
+    // A reply fetched by the shared multi-client player fetch (getvideo.x): its links are already plain
+    // (android / iOS clients, served through the local proxy), so take the "android" path: no deciphering, no SABR.
+    if ([json[@"__trPlainURLs"] boolValue]) {
+        NSString *st = preferences[@"StreamType"];
+        if (!([st isEqualToString:@"custom"] || [st isEqualToString:@"tuberepair"])) {
+            NSMutableDictionary *p = [NSMutableDictionary dictionaryWithDictionary:preferences ?: @{}];
+            p[@"StreamType"] = @"android";
+            preferences = p;
+        }
+    }
 
 
     // formats
@@ -123,15 +133,31 @@ static id TRRelatedRef(NSString *videoId) {
                 }
             }
             
+            // the tweak's own local HD stream (127.0.0.1): its playlist links are relative to that server, so play it as it is
+            NSURL *hlsU = [NSURL URLWithString:hlsStreamURL];
+            BOOL localHD = [[hlsU host] isEqualToString:@"127.0.0.1"] || [[hlsU host] isEqualToString:@"localhost"];
+            if (localHD) {
+                id stream = nil;
+                if ([version() isEqualToString:@"1.3.0"] || [version() isEqualToString:@"1.2.1"]) {
+                    stream = [NSClassFromString(@"YTStream") streamWithURL:hlsU format:4 encrypted:NO precached:NO];
+                } else if (isVersion2x()) {
+                    stream = [NSClassFromString(@"YTStream") streamWithURL:hlsU MIMEType:@"hls" format:4];
+                } else {
+                    stream = [NSClassFromString(@"YTStream") streamWithURL:hlsU format:4 encrypted:NO];
+                }
+                if (stream) [ytStreams addObject:stream];
+                NSLog(@"[TubeReplacer] HD stream for the old player: %@", hlsStreamURL);
+                hlsStreamURL = nil;
+            }
             // this sux, it gives me fucking dubbed feeds, so i get to select the dubbed one out.
-            NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:hlsStreamURL]];
+            NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:hlsStreamURL ?: @""]];
             NSURLResponse *response = nil;
             NSError *error = nil;
 
             // This call blocks the thread
-            NSData *data = [NSURLConnection sendSynchronousRequest:request
+            NSData *data = hlsStreamURL ? [NSURLConnection sendSynchronousRequest:request
                                                 returningResponse:&response
-                                                            error:&error];
+                                                            error:&error] : nil;
 
             if (data != nil && error == nil) {
                 // Handle success
@@ -1331,6 +1357,38 @@ static id TRRelatedRef(NSString *videoId) {
             }
         }
         
+        // the layout above moves often: look anywhere in the reply for the like count and the date when it found nothing
+        if (nextData[@"next"]) {
+            id nx = nextData[@"next"];
+            if (likes <= 0) {
+                NSMutableArray *st = [NSMutableArray arrayWithObject:nx];
+                NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"along with ([0-9][0-9,.\\s]*) other" options:NSRegularExpressionCaseInsensitive error:nil];
+                while ([st count] && likes <= 0) {
+                    id n = [st lastObject]; [st removeLastObject];
+                    if ([n isKindOfClass:[NSArray class]]) { [st addObjectsFromArray:n]; continue; }
+                    if ([n isKindOfClass:[NSString class]]) {
+                        NSTextCheckingResult *m = [re firstMatchInString:n options:0 range:NSMakeRange(0, [n length])];
+                        if (m) likes = (long)[TRJSONUtils numberFromText:[n substringWithRange:[m rangeAtIndex:1]]];
+                        continue;
+                    }
+                    if (![n isKindOfClass:[NSDictionary class]]) continue;
+                    for (NSString *k in @[@"likeCountIfIndifferentNumber", @"likeCount"]) {
+                        id v = n[k];
+                        if ([v respondsToSelector:@selector(longLongValue)] && [v longLongValue] > 0) { likes = (long)[v longLongValue]; break; }
+                    }
+                    [st addObjectsFromArray:[n allValues]];
+                }
+                if (likes > 0) [video setValue:[NSNumber numberWithLong:likes] forKey:l(@"likesCount")];
+            }
+            if (![video valueForKey:l(@"uploadedDate")]) {
+                NSString *ds = [TRJSONUtils stringFromJSON:nx keyPath:@"microformat.microformatDataRenderer.uploadDate"] ?: [TRJSONUtils stringFromJSON:nx keyPath:@"microformat.microformatDataRenderer.publishDate"];
+                NSDate *dt = ds ? [TRJSONUtils dateFromRFC3339:ds] : nil;
+                if (!dt && [ds length] >= 10) dt = [TRJSONUtils dateFromRFC3339:[[ds substringToIndex:10] stringByAppendingString:@"T00:00:00Z"]];
+                if (dt) { [video setValue:dt forKey:l(@"uploadedDate")]; [video setValue:dt forKey:l(@"publishedDate")]; }
+            }
+            NSLog(@"[TubeReplacer] video details from /next: likes=%ld date=%@", likes, [video valueForKey:l(@"uploadedDate")]);
+        }
+
         double dislikeRatio = 0;
         if (nextData[@"dislikes"]) {
             double rawLikes = [nextData[@"dislikes"][@"rawLikes"] doubleValue];

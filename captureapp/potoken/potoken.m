@@ -92,6 +92,8 @@ static TRPOTokenSolver *_sharedInstance = nil;
     [request setValue:@"application/json" forHTTPHeaderField:@"content-type"];
     [request setValue:@"AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw" forHTTPHeaderField:@"x-goog-api-key"];
     [request setValue:@"grpc-web-javascript/0.1" forHTTPHeaderField:@"x-user-agent"];
+    // upstream 0fea3f7 + d93ef8d: send the botguard webview's real user agent as OV-User-Agent
+    [request setValue:([self.userAgent length] ? self.userAgent : @"grpc-web-javascript/0.1") forHTTPHeaderField:@"OV-User-Agent"];
 
     NSError *error = nil;
     NSURLResponse *requestResponse = nil;
@@ -202,6 +204,8 @@ static TRPOTokenSolver *_sharedInstance = nil;
             }
 
             [window addSubview:self.webView];
+
+            self.userAgent = [self.webView stringByEvaluatingJavaScriptFromString:@"navigator.userAgent"];
 
             [self.webView loadHTMLString:html
                                 baseURL:[NSURL URLWithString:@"https://www.youtube.com"]];
@@ -659,6 +663,7 @@ shouldStartLoadWithRequest:(NSURLRequest *)request
 
 -(void)dealloc {
     if (_webView) [_webView release];
+    if (_userAgent) [_userAgent release];
 
     if (_messageId) [_messageId release];
     if (_safeScript) [_safeScript release];

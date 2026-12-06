@@ -8,6 +8,10 @@
     if ([path isEqualToString:@"/ytscframe"]) {
         return YES;
     }
+    // accounts sign-in's botguard frame (upstream 6b3b27d): the same polyfilled page
+    if ([path isEqualToString:@"/_/bscframe"]) {
+        return YES;
+    }
 
     return NO;
 }

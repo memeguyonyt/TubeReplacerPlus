@@ -3,6 +3,7 @@
 #import "captureheaders.h"
 #include "general.h"
 #import "potoken/potoken-google.h"
+#import "common/YoutubeClientType.h"
 
 // Capture 2.0.x talks to the long-dead GData resumable upload API. We keep the
 // app's own queue/UI (KUUploader) and swap the network legs for the YouTube
@@ -291,6 +292,46 @@ static void TRCreateFailed(id me, NSError *err, NSInteger code, NSData *data) {
     [me uploadFailedWithError:(err ?: [NSError errorWithDomain:@"TRCapture" code:code userInfo:nil]) responseData:data];
 }
 
+// The HD fix's idea applied to uploads: the visionOS player client is not asked for a PO token, and the app
+// clients (android / iOS / mobile web) are not sent Studio's "verify it's you" (botguard reauth) challenge
+// that blocks createvideo. So when Studio answers with that challenge, ask the regular InnerTube endpoint to turn
+// the same uploaded file (scotty resource) into a video as one of those clients, signed in with the same cookies.
+static NSArray *TRAltCreateClients(void) {
+    return @[ [YoutubeClientType androidClient], [YoutubeClientType iosClient], [YoutubeClientType webMobileClient], [YoutubeClientType webClient] ];
+}
+static void TRCreateVideoAlt(NSDictionary *metaBody, NSUInteger idx, void (^cb)(NSString *vid)) {
+    NSArray *clients = TRAltCreateClients();
+    if (idx >= [clients count]) { cb(nil); return; }
+    YoutubeClientType *c = clients[idx];
+    NSMutableDictionary *body = [[metaBody mutableCopy] autorelease];
+    NSMutableDictionary *client = [[[c makeContext] mutableCopy] autorelease];
+    if ([gStudioVisitor length]) client[@"visitorData"] = gStudioVisitor;
+    body[@"context"] = @{ @"client": client, @"user": @{ @"onBehalfOfUser": gStudioDelegated ?: @"" } };
+    BOOL app = [c.name isEqualToString:@"ANDROID"] || [c.name isEqualToString:@"IOS"];
+    NSString *host = app ? @"https://youtubei.googleapis.com" : ([c.name isEqualToString:@"MWEB"] ? @"https://m.youtube.com" : @"https://www.youtube.com");
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[host stringByAppendingString:@"/youtubei/v1/upload/createvideo?prettyPrint=false"]]];
+    [req setHTTPMethod:@"POST"];
+    [req setHTTPBody:[NSJSONSerialization dataWithJSONObject:body options:0 error:nil]];
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    if ([c.useragent length]) [req setValue:c.useragent forHTTPHeaderField:@"User-Agent"];
+    [req setValue:c.nameProto forHTTPHeaderField:@"X-YouTube-Client-Name"];
+    [req setValue:c.version forHTTPHeaderField:@"X-YouTube-Client-Version"];
+    if ([gStudioVisitor length]) [req setValue:gStudioVisitor forHTTPHeaderField:@"X-Goog-Visitor-Id"];
+    [req setValue:@"0" forHTTPHeaderField:@"X-Goog-AuthUser"];
+    GTMHTTPFetcher *f = [%c(GTMHTTPFetcher) fetcherWithRequest:req];
+    [f setAuthorizer:[[%c(KUUserAuthenticator) sharedInstance] authentication]];
+    void (^done)(NSString *) = [[cb copy] autorelease];
+    [f beginFetchWithCompletionHandler:^(NSData *data, NSError *err) {
+        NSDictionary *r = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSString *vid = [r isKindOfClass:[NSDictionary class]] && [r[@"videoId"] isKindOfClass:[NSString class]] ? r[@"videoId"] : nil;
+        NSString *challenge = [r isKindOfClass:[NSDictionary class]] ? r[@"responseContext"][@"webResponseContextExtensionData"][@"challenge"][@"type"] : nil;
+        NSLog(@"[TRCapture] createvideo as %@ (%@): http=%ld videoId=%@ challenge=%@ err=%@%@", c.name, host, (long)[f statusCode], vid, challenge, err,
+              vid ? @"" : [@" body=" stringByAppendingString:data ? [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] autorelease] : @"(none)"]);
+        if (vid) { done(vid); return; }
+        TRCreateVideoAlt(metaBody, idx + 1, done);
+    }];
+}
+
 static void TRCreateVideo(KUUploader *me, NSString *scotty, int attempt) {
     id video = TRUpVideo(me);
     objc_setAssociatedObject(video, "trBusy", @"1", OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -352,6 +393,34 @@ static void TRCreateVideo(KUUploader *me, NSString *scotty, int attempt) {
                 objc_setAssociatedObject(me, "trCreated", @"1", OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 [me uploadSucceeded];
                 [me release];
+            } else if (challenge && !objc_getAssociatedObject(video, "trAltTried")) {
+                // first time Studio asks for verification: try the app clients before the reauth page
+                objc_setAssociatedObject(video, "trAltTried", @"1", OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                NSMutableDictionary *mb = [[body mutableCopy] autorelease];
+                [mb removeObjectForKey:@"context"]; [mb removeObjectForKey:@"delegationContext"]; [mb removeObjectForKey:@"botguardClientResponse"];
+                NSLog(@"[TRCapture] studio wants verification, trying createvideo as the app clients");
+                TRCreateVideoAlt(mb, 0, ^(NSString *altVid) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (altVid) {
+                            objc_setAssociatedObject(video, "trBusy", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                            @try { TRMetaSetVideoID(meta, altVid); } @catch (NSException *e) {}
+                            objc_setAssociatedObject(video, "trScotty", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                            objc_setAssociatedObject(me, "trCreated", @"1", OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                            [me uploadSucceeded];
+                            [me release];
+                        } else if (attempt < 2) {
+                            TRStudioReauth(^(BOOL ok) {
+                                if (ok) TRCreateVideo(me, scotty, attempt + 1);
+                                else { objc_setAssociatedObject(video, "trBusy", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); TRCreateFailed(me, nil, 401, nil); }
+                                [me release];
+                            });
+                        } else {
+                            objc_setAssociatedObject(video, "trBusy", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                            TRCreateFailed(me, nil, 401, nil);
+                            [me release];
+                        }
+                    });
+                });
             } else if (challenge && attempt < 2) {
                 TRStudioReauth(^(BOOL ok) {
                     if (ok) TRCreateVideo(me, scotty, attempt + 1);

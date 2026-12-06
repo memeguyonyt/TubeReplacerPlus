@@ -67,7 +67,7 @@ NSString *TRPackageVersion(NSString *packageID) {
     NSString *toAddress = @"me+tubereplacernetworkdump@preloading.dev";
     [mcvc setToRecipients:[NSArray arrayWithObjects:toAddress,nil]];
     [mcvc setSubject:@"TubeReplacer Network Dump"];
-    [mcvc setMessageBody:[NSString stringWithFormat:@"This email contains responses from YouTube that the TubeReplacer tweak recieved. This may contain sensitive information, be careful with sharing it!\n\nYouTube version (fill this in):\n\nTubeReplacer Version: %@\n\nWhat is the issue you are having? (fill this in):", TRPackageVersion(@"dev.preloading.tubereplacer")] isHTML:NO];
+    [mcvc setMessageBody:[NSString stringWithFormat:@"This email contains responses from YouTube that the TubeReplacer tweak recieved. This may contain sensitive information, be careful with sharing it!\n\nYouTube version (fill this in):\n\nTubeReplacer Version: %@\n\nWhat is the issue you are having? (fill this in):", TRPackageVersion(@"dev.memeguyonyt.tubereplacerplus")] isHTML:NO];
     [mcvc addAttachmentData:compressedData mimeType:@"application/zip" fileName:@"networkdump.zip"];
     [self presentViewController:mcvc animated:YES completion:NULL];
 

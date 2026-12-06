@@ -77,8 +77,10 @@
 -(void)loadRegistrationFromStorage {
     TRPOTokenSolver *solver = [TRPOTokenSolver sharedInstance];
     objc_setAssociatedObject(self, "_challengeSolver", solver, OBJC_ASSOCIATION_RETAIN);
+    // the token engine's progress / failure notes go to the log only: playback no longer depends on it,
+    // so a pop-up about it only alarms (it showed on the first video)
     solver.errorAlert = ^(NSString *alertText) {
-        [%c(GIPToast) showToast:alertText forDuration:1.5];
+        NSLog(@"[TubeReplacer] token engine: %@", alertText);
     };
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         [solver setupPOTokenGenerationWithAuth:nil]; // nil for now.

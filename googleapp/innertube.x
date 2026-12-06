@@ -169,6 +169,64 @@ static TRPBSchema *TRSchema(Class cls) {
     return schema;
 }
 
+// 13 - 15: the channel page takes its colour from the header's colour palette (lightsourceColorPaletteData), which the web
+// no longer sends; work it out from the banner the way the app did (a muted, darkened average of the image)
+static NSMutableDictionary *gTRBannerPalettes = nil;
+static NSDictionary *TRBannerPalette(NSArray *sources) {
+    static int want = -1;
+    if (want < 0) {
+        TRPBSchema *sc = TRSchema(NSClassFromString(@"YTIC4TabbedHeaderRenderer"));
+        want = (majorVersion() >= 13 && majorVersion() <= 15 && sc && sc->byName[TRNorm(@"headerColorPalette")]) ? 1 : 0;
+    }
+    if (!want || ![sources count]) return nil;
+    NSString *url = nil; NSInteger best = NSIntegerMax;
+    for (NSDictionary *t in sources) {
+        if (![t isKindOfClass:[NSDictionary class]] || ![t[@"url"] length]) continue;
+        NSInteger w = [t[@"width"] integerValue] ?: 100000;
+        if (w < best) { best = w; url = t[@"url"]; }
+    }
+    if ([url hasPrefix:@"//"]) url = [@"https:" stringByAppendingString:url];
+    if (![url length]) return nil;
+    @synchronized ([NSProcessInfo processInfo]) { if (gTRBannerPalettes[url]) return gTRBannerPalettes[url]; }
+    NSData *d = [NSURLConnection sendSynchronousRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:url] cachePolicy:NSURLRequestReturnCacheDataElseLoad timeoutInterval:8] returningResponse:nil error:nil];
+    UIImage *img = d ? [UIImage imageWithData:d] : nil;
+    if (!img.CGImage) return nil;
+    unsigned char px[16 * 16 * 4] = {0};
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(px, 16, 16, 8, 64, cs, kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, 16, 16), img.CGImage);
+    CGContextRelease(ctx);
+    // average, weighting colourful pixels more so a grey band does not wash the colour out
+    double R = 0, G = 0, B = 0, W = 0;
+    for (int i = 0; i < 256; i++) {
+        double r = px[i*4] / 255.0, g = px[i*4+1] / 255.0, b = px[i*4+2] / 255.0;
+        double mx = MAX(r, MAX(g, b)), mn = MIN(r, MIN(g, b));
+        double w = 0.15 + (mx - mn);
+        R += r * w; G += g * w; B += b * w; W += w;
+    }
+    if (W <= 0) return nil;
+    UIColor *avg = [UIColor colorWithRed:R / W green:G / W blue:B / W alpha:1];
+    CGFloat h = 0, sat = 0, br = 0, a = 1;
+    [avg getHue:&h saturation:&sat brightness:&br alpha:&a];
+    sat = MIN(sat * 1.15, 0.75); br = MAX(MIN(br * 0.8, 0.5), 0.18);
+    UIColor *theme = [UIColor colorWithHue:h saturation:sat brightness:br alpha:1];
+    CGFloat r = 0, g = 0, b = 0;
+    [theme getRed:&r green:&g blue:&b alpha:&a];
+    unsigned int argb = 0xFF000000u | ((unsigned int)lround(r * 255) << 16) | ((unsigned int)lround(g * 255) << 8) | (unsigned int)lround(b * 255);
+    NSDictionary *pal = @{ @"lightsourceColorPaletteData": @{ @"section1Color": @(argb), @"section2Color": @(argb), @"section3Color": @(argb), @"section4Color": @(argb),
+        @"primaryTitleColor": @(0xFFFFFFFFu), @"secondaryTitleColor": @(0xCCFFFFFFu), @"iconActivatedColor": @(0xFFFFFFFFu), @"iconInactiveColor": @(0xB3FFFFFFu) } };
+    NSLog(@"[TubeReplacer] channel colour from banner: #%06X", argb & 0xFFFFFF);
+    @synchronized ([NSProcessInfo processInfo]) {
+        if (!gTRBannerPalettes) gTRBannerPalettes = [[NSMutableDictionary alloc] init];
+        if ([gTRBannerPalettes count] > 100) [gTRBannerPalettes removeAllObjects];
+        gTRBannerPalettes[url] = pal;
+    }
+    return pal;
+}
+
+
 #pragma mark - Encoder: JSON -> protobuf wire bytes
 
 @interface TRStats : NSObject {
@@ -2904,6 +2962,7 @@ static NSDictionary *TRNormalizeResponse(NSDictionary *json) {
                             NSArray *bn = TRImageSources(TRDig(ph, @[@"banner", @"imageBannerViewModel", @"image", @"sources"]));
                             // phones (compact layout) read mobileBanner, tablets banner
                             if ([bn count]) { c4[@"banner"] = @{ @"thumbnails": bn }; c4[@"mobileBanner"] = @{ @"thumbnails": bn }; }
+                            { NSDictionary *pal = TRBannerPalette(bn); if (pal) c4[@"headerColorPalette"] = pal; }
                             for (NSDictionary *row in ([TRDig(ph, @[@"metadata", @"contentMetadataViewModel", @"metadataRows"]) isKindOfClass:[NSArray class]] ? TRDig(ph, @[@"metadata", @"contentMetadataViewModel", @"metadataRows"]) : @[]))
                                 for (NSDictionary *p in ([row[@"metadataParts"] isKindOfClass:[NSArray class]] ? row[@"metadataParts"] : @[])) {
                                     NSString *pt = TRTextOf(p[@"text"]);
@@ -3648,8 +3707,35 @@ static NSDictionary *TRChanChipBar(NSArray *list, NSString *selTok) {
     }
     return @{ @"contents": out };
 }
+// 12.x up to the modern pill era (17.33): the channel sub-menu bar's own "Sort by" dropdown instead of chips
+static BOOL TRWantsSortMenu(void) {
+    static int w = -1;
+    if (w < 0) w = (majorVersion() >= 12 && !TRWantsPills() && NSClassFromString(@"YTIChannelSubMenuSortSupportedRenderers") && NSClassFromString(@"YTChannelSubMenuView")) ? 1 : 0;
+    return w == 1;
+}
+static NSString *TRSortMenuTitle(NSString *t) { // the era's own wording for the web's chips
+    NSString *l = [t lowercaseString];
+    if ([l isEqualToString:@"latest"] || [l isEqualToString:@"newest"]) return @"Date added (newest)";
+    if ([l isEqualToString:@"popular"]) return @"Most popular";
+    if ([l isEqualToString:@"oldest"]) return @"Date added (oldest)";
+    return t;
+}
+static NSDictionary *TRChanSortMenu(NSArray *list, NSString *selTok, NSString *tabTitle) {
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSDictionary *c in list) {
+        BOOL sel = selTok ? [c[@"token"] isEqualToString:selTok] : [c[@"selected"] boolValue];
+        [items addObject:@{ @"title": TRSortMenuTitle(c[@"text"]), @"selected": @(sel),
+            @"continuation": @{ @"reloadContinuationData": @{ @"continuation": c[@"token"] } } }];
+    }
+    // 12.x - 17.32 read the options straight off the channel sub-menu (sortFilterSubMenuItems); sortSetting is kept for builds that use it
+    NSMutableDictionary *csm = [NSMutableDictionary dictionaryWithObject:@{ @"sortFilterSubMenuRenderer": @{ @"title": @"Sort by", @"subMenuItems": items } } forKey:@"sortSetting"];
+    csm[@"sortFilterSubMenuItems"] = items;
+    NSString *tt = [tabTitle isEqualToString:@"Videos"] ? @"Uploads" : tabTitle;
+    if ([tt length]) csm[@"contentTypeSubMenuItems"] = @[ @{ @"title": tt, @"selected": @YES } ];
+    return @{ @"channelSubMenuRenderer": csm };
+}
 static NSDictionary *TRChanChipsFrom(id json, NSString *selTok) {
-    if (!NSClassFromString(@"YTISectionReloadCommand") || majorVersion() < 17) return nil;
+    if (!TRWantsSortMenu() && (!NSClassFromString(@"YTISectionReloadCommand") || majorVersion() < 17)) return nil;
     NSMutableArray *list = [NSMutableArray array];
     NSMutableArray *vms = [NSMutableArray array], *crs = [NSMutableArray array];
     TRCollectKey(json, @"chipViewModel", vms, 0); TRCollectKey(json, @"chipCloudChipRenderer", crs, 0);
@@ -3665,13 +3751,16 @@ static NSDictionary *TRChanChipsFrom(id json, NSString *selTok) {
         NSString *t = TRTextOf(c[@"text"]);
         if ([tok isKindOfClass:[NSString class]] && [t length]) [list addObject:@{ @"text": t, @"token": tok, @"selected": @([c[@"isSelected"] boolValue]) }];
     }
+    NSLog(@"[TubeReplacer] channel sort chips: %lu view model(s), %lu chip renderer(s) -> %lu usable (sort menu=%d)", (unsigned long)[vms count], (unsigned long)[crs count], (unsigned long)[list count], TRWantsSortMenu());
     if ([list count] < 2) return nil;
     @synchronized ([NSProcessInfo processInfo]) {
         if (!gTRChanChipLists) gTRChanChipLists = [[NSMutableDictionary alloc] init];
         if ([gTRChanChipLists count] > 200) [gTRChanChipLists removeAllObjects];
         for (NSDictionary *c in list) gTRChanChipLists[c[@"token"]] = list;
     }
-    return TRChanChipBar(list, selTok);
+    NSMutableDictionary *bar = [[TRChanChipBar(list, selTok) mutableCopy] autorelease];
+    bar[@"trList"] = list;
+    return bar;
 }
 static NSArray *TRWithChipSection(id contents, NSDictionary *chips) {
     NSMutableArray *c = [NSMutableArray arrayWithObject:@{ @"chipCloudRenderer": @{ @"chips": chips[@"contents"] ?: @[], @"horizontalScrollable": @YES } }];
@@ -3750,10 +3839,12 @@ static void TRInlineChannelTabs(NSDictionary *norm, NSDictionary *aboutVM, void 
                     if (content && ![title isEqualToString:@"Home"]) {
                         // Latest / Popular / Oldest above the videos
                         NSDictionary *chips = TRChanChipsFrom(tj, nil);
+                        NSLog(@"[TubeReplacer] channel tab %@: chips=%d content=%@", title, chips != nil, [[content allKeys] componentsJoinedByString:@","]);
                         if (chips && [content[@"sectionListRenderer"] isKindOfClass:[NSDictionary class]]) {
                             // a channel tab draws no section list header: the chips go in as the list's first section
                             NSMutableDictionary *sl = [[content[@"sectionListRenderer"] mutableCopy] autorelease];
-                            sl[@"contents"] = TRWithChipSection(sl[@"contents"], chips);
+                            if (TRWantsSortMenu()) sl[@"subMenu"] = TRChanSortMenu(chips[@"trList"], nil, title); // 12 - 17.32: the "Sort by" dropdown
+                            else sl[@"contents"] = TRWithChipSection(sl[@"contents"], chips);
                             content = @{ @"sectionListRenderer": sl };
                             NSLog(@"[TubeReplacer] channel tab %@: %lu sort chip(s)", title, (unsigned long)[chips[@"contents"] count]);
                         }
@@ -4395,6 +4486,8 @@ void TRFetchWebPlayerSigned(NSString *videoID, NSNumber *sts, void (^cb)(NSDicti
 
 static void TRPostInnerTubeEx(NSString *endpoint, NSDictionary *body, BOOL anon, void (^cb)(NSDictionary *json, NSInteger code, NSError *err));
 static void TRPostInnerTube(NSString *endpoint, NSDictionary *body, void (^cb)(NSDictionary *json, NSInteger code, NSError *err)) { TRPostInnerTubeEx(endpoint, body, NO, cb); }
+// for the other hook files (channels.x: the 1.x channel store)
+void TRPostInnerTubeShared(NSString *endpoint, NSDictionary *body, void (^cb)(NSDictionary *json, NSInteger code, NSError *err)) { TRPostInnerTubeEx(endpoint, body, NO, cb); }
 static void TRPostInnerTubeEx(NSString *endpoint, NSDictionary *body, BOOL anon, void (^cb)(NSDictionary *json, NSInteger code, NSError *err)) {
     YoutubeClientType *client = [YoutubeClientType webClient];
     NSMutableDictionary *ctx = [NSMutableDictionary dictionaryWithDictionary:[client makeContext]];
@@ -6919,7 +7012,8 @@ static void TRBridgeRun(id service, NSURLRequest *httpReq, id parser, NSString *
                 NSMutableDictionary *s2 = [[sl mutableCopy] autorelease];
                 id hc = TRDig(s2, @[@"header", @"feedFilterChipBarRenderer"]);
                 [s2 removeObjectForKey:@"header"];
-                s2[@"contents"] = TRWithChipSection(s2[@"contents"], [hc isKindOfClass:[NSDictionary class]] ? hc : TRChanChipBar(chanChips, chipTok));
+                if (TRWantsSortMenu()) s2[@"subMenu"] = TRChanSortMenu(chanChips, chipTok, @"Videos");
+                else s2[@"contents"] = TRWithChipSection(s2[@"contents"], [hc isKindOfClass:[NSDictionary class]] ? hc : TRChanChipBar(chanChips, chipTok));
                 sl = s2;
             }
             if ([sl isKindOfClass:[NSDictionary class]]) {
@@ -7644,11 +7738,56 @@ static void TRDumpSchema(Class cls, int depth, NSString *indent, NSMutableSet *s
     for (TRPBField *f in [sc->byNumber allValues]) if (f->msgClass) TRDumpSchema(f->msgClass, depth + 1, [indent stringByAppendingString:@" "], seen);
 }
 
+static NSString *TRActISODate(NSString *ago) {
+    NSDate *dt = [ago length] ? [TRJSONUtils dateFromTimeAgo:[[ago stringByReplacingOccurrencesOfString:@"Streamed " withString:@""] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]] : nil;
+    if (!dt) return nil;
+    NSDateFormatter *f = [[[NSDateFormatter alloc] init] autorelease];
+    [f setLocale:[[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"] autorelease]];
+    [f setTimeZone:[NSTimeZone timeZoneWithName:@"UTC"]];
+    [f setDateFormat:@"yyyy-MM-dd'T'HH:mm:ss.000'Z'"];
+    return [f stringFromDate:dt];
+}
 static void TRCollectVideos(id node, NSMutableArray *out, NSMutableSet *ids, int depth) {
     if (depth > 40 || [out count] >= 60) return;
     if ([node isKindOfClass:[NSArray class]]) { for (id e in node) TRCollectVideos(e, out, ids, depth + 1); return; }
     if (![node isKindOfClass:[NSDictionary class]]) return;
     NSDictionary *d = node;
+    // today's home feed is made of lockupViewModels (no videoId/title keys): the 1.3.0 activity reads the same feed
+    if ([d[@"lockupViewModel"] isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *lv = d[@"lockupViewModel"];
+        NSString *vid = [lv[@"contentId"] isKindOfClass:[NSString class]] ? lv[@"contentId"] : nil;
+        NSString *ctype = [lv[@"contentType"] description];
+        NSString *title = TRTextOf(TRDig(lv, @[@"metadata", @"lockupMetadataViewModel", @"title"]));
+        if ([vid length] == 11 && [title length] && ![ids containsObject:vid] && (!ctype || [ctype rangeOfString:@"VIDEO"].location != NSNotFound)) {
+            [ids addObject:vid];
+            NSArray *rows = TRDig(lv, @[@"metadata", @"lockupMetadataViewModel", @"metadata", @"contentMetadataViewModel", @"metadataRows"]);
+            NSString *chan = @"", *ago = nil, *cid = nil;
+            if ([rows isKindOfClass:[NSArray class]]) {
+                for (NSUInteger r = 0; r < [rows count]; r++) {
+                    NSArray *parts = [rows[r] isKindOfClass:[NSDictionary class]] ? rows[r][@"metadataParts"] : nil;
+                    if (![parts isKindOfClass:[NSArray class]]) continue;
+                    for (NSDictionary *pt in parts) {
+                        NSString *t = TRTextOf([pt isKindOfClass:[NSDictionary class]] ? pt[@"text"] : nil);
+                        if (![t length]) continue;
+                        if (r == 0 && ![chan length]) chan = t;
+                        if ([t hasSuffix:@" ago"]) ago = t;
+                    }
+                }
+            }
+            id onTap = TRDig(lv, @[@"metadata", @"lockupMetadataViewModel", @"image", @"decoratedAvatarViewModel", @"rendererContext", @"commandContext", @"onTap", @"innertubeCommand", @"browseEndpoint", @"browseId"]);
+            if ([onTap isKindOfClass:[NSString class]]) cid = onTap;
+            NSArray *srcs = TRDig(lv, @[@"contentImage", @"thumbnailViewModel", @"image", @"sources"]);
+            NSString *turl = [[srcs lastObject] isKindOfClass:[NSDictionary class]] ? [srcs lastObject][@"url"] : nil;
+            if (![turl length]) turl = [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hqdefault.jpg", vid];
+            NSDictionary *tn = @{ @"url": turl };
+            NSMutableDictionary *sn = [NSMutableDictionary dictionaryWithDictionary:@{ @"title": title, @"channelTitle": chan, @"channelId": cid ?: @"", @"type": @"upload",
+                @"thumbnails": @{ @"default": tn, @"medium": tn, @"high": tn, @"standard": tn } }];
+            NSString *iso = TRActISODate(ago);
+            if (iso) sn[@"publishedAt"] = iso;
+            [out addObject:@{ @"kind": @"youtube#activity", @"snippet": sn, @"contentDetails": @{ @"upload": @{ @"videoId": vid } } }];
+        }
+        return;
+    }
     NSString *vid = [d[@"videoId"] isKindOfClass:[NSString class]] ? d[@"videoId"] : nil;
     NSString *title = TRTextOf(d[@"title"]);
     if ([vid length] && [title length] && ![ids containsObject:vid] && (d[@"thumbnail"] || d[@"lengthText"] || d[@"shortBylineText"] || d[@"ownerText"])) {
@@ -7658,10 +7797,11 @@ static void TRCollectVideos(id node, NSMutableArray *out, NSMutableSet *ids, int
         NSArray *thumbs = TRDig(d, @[@"thumbnail", @"thumbnails"]);
         NSString *turl = [[thumbs lastObject] isKindOfClass:[NSDictionary class]] ? [thumbs lastObject][@"url"] : [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hqdefault.jpg", vid];
         NSDictionary *tn = @{ @"url": turl ?: @"" };
-        [out addObject:@{ @"kind": @"youtube#activity",
-            @"snippet": @{ @"title": title, @"channelTitle": chan, @"channelId": cid ?: @"", @"type": @"upload",
-                           @"thumbnails": @{ @"default": tn, @"medium": tn, @"high": tn, @"standard": tn } },
-            @"contentDetails": @{ @"upload": @{ @"videoId": vid } } }];
+        NSMutableDictionary *sn = [NSMutableDictionary dictionaryWithDictionary:@{ @"title": title, @"channelTitle": chan, @"channelId": cid ?: @"", @"type": @"upload",
+                           @"thumbnails": @{ @"default": tn, @"medium": tn, @"high": tn, @"standard": tn } }];
+        NSString *iso = TRActISODate(TRTextOf(d[@"publishedTimeText"]));
+        if (iso) sn[@"publishedAt"] = iso;
+        [out addObject:@{ @"kind": @"youtube#activity", @"snippet": sn, @"contentDetails": @{ @"upload": @{ @"videoId": vid } } }];
         return;
     }
     for (id v in [d allValues]) TRCollectVideos(v, out, ids, depth + 1);
@@ -9671,6 +9811,30 @@ static void TROpenCommentsPanel(UIView *from, id responder) {
 }
 %end
 %end
+// 12.x only shows the channel sort control when this cold-config flag is on
+%group ChannelSortFlag
+%hook YTColdConfig
+- (BOOL)isChannelSortEnabled { return YES; }
+%end
+%end
+
+// YouTube Kids: it has no quality menu, and its automatic choice first drops every stream bigger than the screen (and HD on
+// cellular), so the HD streams the tweak adds never got picked. Keep them all: it then takes the best one (up to its own cap),
+// the way the main app plays HD
+%group KidsHD
+%hook MLStreamManifest
+- (id)filterStreamsByScreenSizeAndNetworkStatus:(id)status requiresHLSOnCellNetworks:(BOOL)hls {
+    id r = %orig;
+    static int logged = 0;
+    if (logged++ < 3) NSLog(@"[TubeReplacer] kids HD: keeping every stream (not filtered by screen size)");
+    return self ?: r;
+}
+%end
+%hook MLStream
+- (BOOL)fitsSizeOfPrimaryScreen { return YES; }
+%end
+%end
+
 %group ChanChipReload
 %hook YTSectionReloadCommandHandler
 - (void)executeWithCommand:(id)cmd entry:(id)entry fromView:(id)view sender:(id)sender completionBlock:(id)cb {
@@ -10254,6 +10418,8 @@ static void tr_bg(id self_, SEL _cmd, id httpReq, id authorizer, id completion, 
         }
         if (majorVersion() >= 11 && [NSClassFromString(@"YTCompactChannelCell") instancesRespondToSelector:@selector(enableSubscribeSwitch)]) { %init(CompactChannelLook); }
         if (NSClassFromString(@"YTSectionReloadCommandHandler")) %init(ChanChipReload);
+        if (TRIsKidsApp() && NSClassFromString(@"MLStreamManifest") && [NSClassFromString(@"MLStreamManifest") instancesRespondToSelector:@selector(filterStreamsByScreenSizeAndNetworkStatus:requiresHLSOnCellNetworks:)]) %init(KidsHD);
+        if (TRWantsSortMenu() && [NSClassFromString(@"YTColdConfig") instancesRespondToSelector:@selector(isChannelSortEnabled)]) %init(ChannelSortFlag);
         if ((TRWantsPills() || TRPrePillEra()) && NSClassFromString(@"YTC4TabbedHeaderViewController")) %init(AboutTap);
         if (TRPrePillEra() && NSClassFromString(@"YTCommentsHeaderView") && NSClassFromString(@"YTCommentsHeaderCellController")) %init(CommentsTeaser);
         if (TRWantsPills() && NSClassFromString(@"YTSlimVideoScrollableDetailsActionsView") && NSClassFromString(@"YTSlimVideoDetailsActionView")) { %init(PillBar); NSLog(@"[TubeReplacer] watch page: pill buttons on"); }
