@@ -5,6 +5,28 @@
 
 #include <Foundation/Foundation.h>
 extern void TRNoteProfile(NSString *name, NSString *handle, NSString *photo);
+extern void TRPostInnerTubeShared(NSString *endpoint, NSDictionary *body, void (^cb)(NSDictionary *json, NSInteger code, NSError *err));
+
+// every {accountItem: ...} in a reply (the account list / switcher nest them differently)
+static void TRProfileCollectItems(id n, NSMutableArray *out, int depth) {
+    if (depth > 24) return;
+    if ([n isKindOfClass:[NSDictionary class]]) {
+        if ([n[@"accountItem"] isKindOfClass:[NSDictionary class]]) { [out addObject:n]; return; }
+        for (id k in n) TRProfileCollectItems(n[k], out, depth + 1);
+    } else if ([n isKindOfClass:[NSArray class]]) { for (id e in n) TRProfileCollectItems(e, out, depth + 1); }
+}
+// the account's page id (brand accounts have one), wherever it sits among the supported tokens
+static NSString *TRProfilePageId(NSDictionary *account) {
+    id ai = account[@"accountItem"], se = [ai isKindOfClass:[NSDictionary class]] ? ai[@"serviceEndpoint"] : nil;
+    id sa = [se isKindOfClass:[NSDictionary class]] ? se[@"selectActiveIdentityEndpoint"] : nil;
+    id toks = [sa isKindOfClass:[NSDictionary class]] ? sa[@"supportedTokens"] : nil;
+    for (id t in ([toks isKindOfClass:[NSArray class]] ? toks : @[])) {
+        id pt = [t isKindOfClass:[NSDictionary class]] ? t[@"pageIdToken"] : nil;
+        id pid = [pt isKindOfClass:[NSDictionary class]] ? pt[@"pageId"] : nil;
+        if ([pid isKindOfClass:[NSString class]] && [pid length]) return pid;
+    }
+    return nil;
+}
 #import <CoreGraphics/CoreGraphics.h>
 #include "appheaders.h"
 #include "Translators/TRTranslators.h"
@@ -53,7 +75,8 @@ extern void TRNoteProfile(NSString *name, NSString *handle, NSString *photo);
         NSDictionary *accountInfo = nil;
         for (NSDictionary *account in accounts) {
             // i hope this'll work
-            NSString *accountPageId = [TRJSONUtils stringFromJSON:account keyPath:@"accountItem.serviceEndpoint.selectActiveIdentityEndpoint.supportedTokens[0].pageIdToken.pageId"];
+            if (![account isKindOfClass:[NSDictionary class]]) continue;
+            NSString *accountPageId = TRProfilePageId(account);
             if ([auth pageID] == nil && accountPageId == nil) {
                 accountInfo = account[@"accountItem"];
                 break;
@@ -192,10 +215,27 @@ extern void TRNoteProfile(NSString *name, NSString *handle, NSString *photo);
         originalResponseBlock(profile);
     };
 
-    [self makeGETRequest:request 
-              withParser:[self valueForKey:l(@"userProfileParser")] 
-           responseBlock:newResponseBlock 
-              errorBlock:errorBlock];
+    // m.youtube.com/getAccountSwitcherEndpoint answers with an HTML page now, which the app's parser cannot read: the
+    // profile request then fails, the account name/photo never show and (10.x) the comments panel crashes without a
+    // profile. The signed-in InnerTube account list carries the same accountItem entries, so it goes first.
+    id parser = [self valueForKey:l(@"userProfileParser")];
+    void (^newBlock)(id) = [[newResponseBlock copy] autorelease];
+    id errBlock = [[errorBlock copy] autorelease];
+    [self retain];
+    TRPostInnerTubeShared(@"account/accounts_list", @{}, ^(NSDictionary *json, NSInteger code, NSError *err) {
+        NSMutableArray *items = [NSMutableArray array];
+        @try { if (json && code < 400) TRProfileCollectItems(json, items, 0); } @catch (NSException *e) {}
+        NSLog(@"[TubeReplacer] user profile: account list http=%ld, %lu account(s)%@", (long)code, (unsigned long)[items count], [items count] ? @"" : @", trying the switcher");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([items count]) {
+                @try { newBlock(items); }
+                @catch (NSException *e) { NSLog(@"[TubeReplacer] user profile: building threw %@", e); }
+            } else {
+                [self makeGETRequest:request withParser:parser responseBlock:newBlock errorBlock:errBlock];
+            }
+            [self release];
+        });
+    });
 }
 
 

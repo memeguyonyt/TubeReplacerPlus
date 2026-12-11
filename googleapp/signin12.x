@@ -1106,6 +1106,25 @@ __attribute__((constructor)) static void TRInstallAdviceHooks(void) {
 %end
 
 
+// Diagnostic: what the player is given to play (first items of a session)
+%hook AVPlayerItem
+-(id)initWithAsset:(id)asset automaticallyLoadedAssetKeys:(id)keys {
+    static int n = 0;
+    if (n++ < 12) @try { NSLog(@"[TubeReplacer] player item for %@", [asset respondsToSelector:@selector(URL)] ? [asset performSelector:@selector(URL)] : asset); } @catch (NSException *e) {}
+    return %orig;
+}
+-(id)initWithAsset:(id)asset {
+    static int n = 0;
+    if (n++ < 12) @try { NSLog(@"[TubeReplacer] player item for %@", [asset respondsToSelector:@selector(URL)] ? [asset performSelector:@selector(URL)] : asset); } @catch (NSException *e) {}
+    return %orig;
+}
+-(id)initWithURL:(id)url {
+    static int n = 0;
+    if (n++ < 12) NSLog(@"[TubeReplacer] player item for URL %@", url);
+    return %orig;
+}
+%end
+
 // Diagnostic: why the player never starts (AVPlayerItem failures / error log entries)
 __attribute__((constructor)) static void TRWatchPlayerItems(void) {
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];

@@ -188,6 +188,9 @@
 // builds has no URL and the app throws while wrapping it. There is nothing to show there anyway.
 %hook YTChannelViewController
 - (void)loadActivity {
+    // 2.0 - 2.3: the activity tab shows the channel's most popular videos (requestForEventsWithChannelID: / makeEventsRequest:)
+    NSString *v = version();
+    if ([v hasPrefix:@"2.0."] || [v hasPrefix:@"2.1."] || [v hasPrefix:@"2.2."] || [v hasPrefix:@"2.3."]) { %orig; return; }
     NSLog(@"[TubeReplacer] channel: skipping the dead activity feed");
 }
 %end

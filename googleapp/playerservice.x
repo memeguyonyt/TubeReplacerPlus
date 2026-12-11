@@ -1018,7 +1018,9 @@ static NSArray *TRVisionOSHD(NSString *videoID) {
         NSLog(@"[TubeReplacer] HD visionOS: %@ status %@, %lu adaptive format(s)", videoID, st, (unsigned long)na);
         if (![st isEqualToString:@"OK"] || !na) return nil;
         id one = [TRPlayerPrefs() objectForKey:@"HDSingleFile"];
-        if (TRAppHasHLS() && !(one && [one boolValue])) {
+        // 10.x lists these as plain muxed streams and plays them as one progressive file: a playlist URL there never loads
+        // (0:00 / 0:00, scrubbing jumps back to the start), so 10.x gets the locally merged MP4 instead
+        if (TRAppHasHLS() && !(one && [one boolValue]) && majorVersion() != 10) {
             // TubeX's local stream server: the playlist is ready after two small range requests per stream, each fragment
             // is converted to MPEG-TS when the player asks for it (playback starts at once and buffers while playing)
             NSArray *vs = TRAdaptiveVideo(j), *as = TRAdaptiveAudio(j);

@@ -90,6 +90,53 @@ extern void TRFetchChannelJSON(NSString *channelID, void (^cb)(NSDictionary *jso
 
 %end
 
+#pragma mark - Channel Banner (2.0 - 2.3)
+
+extern void TRFetchChannelBanner(NSString *channelID, void (^cb)(NSURL *url));
+static BOOL TRIs2xApp(void) { NSString *v = version(); return [v hasPrefix:@"2.0."] || [v hasPrefix:@"2.1."] || [v hasPrefix:@"2.2."] || [v hasPrefix:@"2.3."]; }
+
+%hook YTGDataService
+// the channel page's banner comes from the GData branding feed (gone): answer it with the banner of the web channel page
+-(void)makeBrandingRequestWithChannelID:(NSString *)channelId responseBlock:(id)responseBlock errorBlock:(id)errorBlock {
+    if (!TRIs2xApp() || ![channelId length]) { %orig; return; }
+    id rb = [[responseBlock copy] autorelease], eb = [[errorBlock copy] autorelease];
+    TRFetchChannelBanner(channelId, ^(NSURL *url) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id branding = nil;
+            @try {
+                Class bc = NSClassFromString(@"YTBranding");
+                if (url && [bc instancesRespondToSelector:@selector(initWithChannelBannerURL:)]) // 2.3.x
+                    branding = [[[bc alloc] performSelector:@selector(initWithChannelBannerURL:) withObject:url] autorelease];
+                else if (url && [bc instancesRespondToSelector:@selector(initWithWatermarkURL:bannerURL:bannerTargetURL:channelBannerURL:featuredPlaylistID:)]) // 2.0 - 2.2
+                    branding = [((id (*)(id, SEL, id, id, id, id, id))objc_msgSend)([bc alloc], @selector(initWithWatermarkURL:bannerURL:bannerTargetURL:channelBannerURL:featuredPlaylistID:), nil, nil, nil, url, nil) autorelease];
+            } @catch (NSException *e) { NSLog(@"[TubeReplacer] channel banner: %@", e); }
+            if (branding) { [self performResponseBlock:rb response:branding]; return; }
+            if (eb) ((void (^)(id))eb)([NSError errorWithDomain:@"TubeReplacer" code:404 userInfo:nil]);
+        });
+    });
+}
+%end
+
+%hook YTImageService
+// 2.x: the banner image (a yt3 "fcrop64" link): the app's image loader fails on it (the header then hides the banner), so it is
+// loaded here and handed to the app's own response block
+-(void)makeImageRequestWithURL:(NSURL *)url responseBlock:(id)responseBlock errorBlock:(id)errorBlock {
+    NSString *u = [url isKindOfClass:[NSURL class]] ? [url absoluteString] : nil;
+    if (!TRIs2xApp() || [u rangeOfString:@"fcrop64="].location == NSNotFound) { %orig; return; }
+    void (^rb)(id, BOOL) = [[responseBlock copy] autorelease];
+    void (^eb)(NSError *) = [[errorBlock copy] autorelease];
+    NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReturnCacheDataElseLoad timeoutInterval:15];
+    [rq setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 6_1 like Mac OS X)" forHTTPHeaderField:@"User-Agent"];
+    [NSURLConnection sendAsynchronousRequest:rq queue:[NSOperationQueue mainQueue] completionHandler:^(NSURLResponse *resp, NSData *d, NSError *err) {
+        UIImage *img = [d length] ? [UIImage imageWithData:d] : nil;
+        NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)resp statusCode] : 0;
+        NSLog(@"[TubeReplacer] channel banner image: http=%ld %lu bytes %@ err=%@", (long)code, (unsigned long)[d length], img ? NSStringFromCGSize(img.size) : @"(not an image)", err);
+        if (img && rb) rb(img, NO);
+        else if (eb) eb(err ?: [NSError errorWithDomain:@"TubeReplacer" code:code userInfo:nil]);
+    }];
+}
+%end
+
 #pragma mark - Channel Parsing
 
 %hook YTChannelParser

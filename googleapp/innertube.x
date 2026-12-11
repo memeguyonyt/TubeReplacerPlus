@@ -649,6 +649,33 @@ static NSDictionary *TRDecodeMessage(NSData *data, Class cls, int depth) {
 
 #pragma mark - Response normalization (today's InnerTube JSON -> the renderers these apps know)
 
+// copy of obj without any frameworkUpdates / entityBatchUpdate blocks (counted in *n); untouched objects are returned as-is
+static id TRStripEntityUpdates(id obj, NSUInteger *n, int depth) {
+    if (depth > 40) return obj;
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *out = nil;
+        for (NSString *k in [obj allKeys]) {
+            if ([k isEqual:@"frameworkUpdates"] || [k isEqual:@"entityBatchUpdate"]) {
+                if (!out) out = [[obj mutableCopy] autorelease];
+                [out removeObjectForKey:k]; (*n)++; continue;
+            }
+            id v = obj[k], v2 = TRStripEntityUpdates(v, n, depth + 1);
+            if (v2 != v) { if (!out) out = [[obj mutableCopy] autorelease]; out[k] = v2; }
+        }
+        return out ?: obj;
+    }
+    if ([obj isKindOfClass:[NSArray class]]) {
+        NSMutableArray *out = nil; NSUInteger i = 0;
+        for (id v in obj) {
+            id v2 = TRStripEntityUpdates(v, n, depth + 1);
+            if (v2 != v) { if (!out) out = [[obj mutableCopy] autorelease]; out[i] = v2; }
+            i++;
+        }
+        return out ?: obj;
+    }
+    return obj;
+}
+
 static id TRDig(id node, NSArray *path) {
     for (id k in path) {
         if ([k isKindOfClass:[NSNumber class]]) {
@@ -1043,6 +1070,39 @@ static NSArray *TRImageSources(id sources) {
     return a;
 }
 
+// the web's short ages ("19y ago", "3mo ago") as the apps wrote them ("19 years ago")
+static NSString *TRLongAge(NSString *a) {
+    if (![a length]) return a;
+    static NSRegularExpression *re = nil;
+    if (!re) re = [[NSRegularExpression alloc] initWithPattern:@"^(\\d+)\\s*(y|yr|yrs|mo|mos|w|wk|wks|d|h|hr|hrs|m|min|mins|s|sec|secs) ago$" options:NSRegularExpressionCaseInsensitive error:nil];
+    NSTextCheckingResult *m = [re firstMatchInString:a options:0 range:NSMakeRange(0, [a length])];
+    if (!m) return a;
+    int n = [[a substringWithRange:[m rangeAtIndex:1]] intValue];
+    NSString *u = [[a substringWithRange:[m rangeAtIndex:2]] lowercaseString], *w = nil;
+    if ([u hasPrefix:@"y"]) w = @"year"; else if ([u hasPrefix:@"mo"]) w = @"month"; else if ([u hasPrefix:@"w"]) w = @"week";
+    else if ([u hasPrefix:@"d"]) w = @"day"; else if ([u hasPrefix:@"h"]) w = @"hour"; else if ([u hasPrefix:@"m"]) w = @"minute"; else w = @"second";
+    return [NSString stringWithFormat:@"%d %@%@ ago", n, w, n == 1 ? @"" : @"s"];
+}
+// "Title 3 minutes 1.2 million views 19 years ago" (the lockup's accessibility label) -> "1.2M views"
+static NSString *TRViewsFromLabel(NSString *lab) {
+    if (![lab length]) return nil;
+    static NSRegularExpression *re = nil;
+    if (!re) re = [[NSRegularExpression alloc] initWithPattern:@"([0-9][0-9,.]*)\\s*(thousand|million|billion|K|M|B)?\\s+views" options:NSRegularExpressionCaseInsensitive error:nil];
+    NSArray *ms = [re matchesInString:lab options:0 range:NSMakeRange(0, [lab length])];
+    NSTextCheckingResult *m = [ms lastObject];
+    if (!m) return nil;
+    NSString *num = [lab substringWithRange:[m rangeAtIndex:1]];
+    NSString *mul = [m rangeAtIndex:2].location != NSNotFound ? [[lab substringWithRange:[m rangeAtIndex:2]] lowercaseString] : @"";
+    NSString *suf = [mul hasPrefix:@"t"] || [mul isEqualToString:@"k"] ? @"K" : ([mul hasPrefix:@"m"] ? @"M" : ([mul hasPrefix:@"b"] ? @"B" : @""));
+    if (![suf length]) { // a plain count: shorten it like the apps do
+        double v = [[num stringByReplacingOccurrencesOfString:@"," withString:@""] doubleValue];
+        if (v >= 1e9) { num = [NSString stringWithFormat:@"%.*f", v < 1e10 ? 1 : 0, v / 1e9]; suf = @"B"; }
+        else if (v >= 1e6) { num = [NSString stringWithFormat:@"%.*f", v < 1e7 ? 1 : 0, v / 1e6]; suf = @"M"; }
+        else if (v >= 1e3) { num = [NSString stringWithFormat:@"%.*f", v < 1e4 ? 1 : 0, v / 1e3]; suf = @"K"; }
+        if ([num hasSuffix:@".0"]) num = [num substringToIndex:[num length] - 2];
+    }
+    return [NSString stringWithFormat:@"%@%@ views", num, suf];
+}
 // lockupViewModel (current web/mweb lists) -> compactVideoRenderer / compactPlaylistRenderer
 static NSDictionary *TRFromLockup(NSDictionary *l) {
     NSString *cid = l[@"contentId"], *type = l[@"contentType"] ?: @"";
@@ -1129,8 +1189,9 @@ static NSDictionary *TRFromLockup(NSDictionary *l) {
             v[@"longBylineText"] = by; v[@"shortBylineText"] = by;
         } else { v[@"longBylineText"] = TRSimpleText(channel); v[@"shortBylineText"] = TRSimpleText(channel); }
     }
+    if (!views) views = TRViewsFromLabel(TRDig(l, @[@"rendererContext", @"accessibilityContext", @"label"]));
     if (views) { v[@"viewCountText"] = TRSimpleText(views); v[@"shortViewCountText"] = TRSimpleText(views); }
-    if (when) v[@"publishedTimeText"] = TRSimpleText(when);
+    if (when) v[@"publishedTimeText"] = TRSimpleText(TRLongAge(when));
     {   // the channel's picture sits next to the title in the lockup metadata
         NSArray *cav = TRDig(l, @[@"metadata", @"lockupMetadataViewModel", @"image", @"decoratedAvatarViewModel", @"avatar", @"avatarViewModel", @"image", @"sources"]);
         if (![TRImageSources(cav) count]) cav = TRDig(l, @[@"metadata", @"lockupMetadataViewModel", @"image", @"avatarViewModel", @"image", @"sources"]);
@@ -1530,6 +1591,9 @@ static id TRFillDescriptionBody(id n, NSDictionary *desc, int depth) {
     return m;
 }
 static int gTRAutoplayOn = -1;   // the app's autoplay switch as last read (-1 unknown)
+static BOOL TRAutonavOff13(void);
+static int gTRAutonavSetting = -1; // 12.x / 13.x: YTSettings autonavSettingsState (1 on, 2 off; -1 unknown)
+static int gTRReqAutonav = -1;   // 10.x - 12.x: the autonavState the app put in its last next request (1 on by default, 2 switched on, 3 off)
 static BOOL gTRAutoplayExplicit = NO; // the user flipped the switch (or did in an earlier session): passive reads don't override it
 static BOOL gTRWatchInPlaylist = NO; // the watch page being shown belongs to a playlist (those always go on to the next video)
 
@@ -1676,6 +1740,61 @@ static void TRAddLiveChat(NSMutableDictionary *r, NSMutableDictionary *single, N
     po[@"playerOverlayRenderer"] = por;
     r[@"playerOverlays"] = po;
 }
+// the ⋮ menu of a 16.x video card: Save to Watch later / Save to playlist
+static NSDictionary *TRVideoMenu16(NSString *vid) {
+    if (![vid length]) return nil;
+    return @{ @"menuRenderer": @{ @"items": @[
+        @{ @"menuServiceItemRenderer": @{ @"text": TRSimpleText(@"Save to Watch later"), @"icon": @{ @"iconType": @3 },
+            @"serviceEndpoint": @{ @"playlistEditEndpoint": @{ @"playlistId": @"WL", @"actions": @[ @{ @"addedVideoId": vid, @"action": @"ACTION_ADD_VIDEO" } ] } } } },
+        @{ @"menuNavigationItemRenderer": @{ @"text": TRSimpleText(@"Save to playlist"), @"icon": @{ @"iconType": @46 },
+            @"navigationEndpoint": @{ @"addToPlaylistEndpoint": @{ @"videoId": vid } } } } ],
+        @"accessibility": @{ @"accessibilityData": @{ @"label": @"Action menu" } } } };
+}
+// the web's related videos no longer carry view counts ("channel · 2 weeks ago"): fill them in from the Return YouTube Dislike
+// API's viewCount, all at once in parallel (at most ~4 s for the whole list)
+static NSMutableDictionary *TRViewsCache(void) { static NSMutableDictionary *d = nil; if (!d) d = [[NSMutableDictionary alloc] init]; return d; }
+static void TRBackfillRelatedViews(NSMutableArray *related) {
+    NSMutableArray *need = [NSMutableArray array];
+    for (NSUInteger i = 0; i < [related count] && i < 30; i++) {
+        NSDictionary *cv = related[i][@"compactVideoRenderer"];
+        if (![cv isKindOfClass:[NSDictionary class]] || ![cv[@"videoId"] length] || TRTextOf(cv[@"viewCountText"]) || TRTextOf(cv[@"shortViewCountText"])) continue;
+        [need addObject:@(i)];
+    }
+    if (![need count]) return;
+    dispatch_group_t g = dispatch_group_create();
+    dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+    for (NSNumber *ix in need) {
+        NSString *vid = related[[ix unsignedIntegerValue]][@"compactVideoRenderer"][@"videoId"];
+        @synchronized ([NSProcessInfo processInfo]) { if (TRViewsCache()[vid]) continue; }
+        dispatch_group_async(g, q, ^{
+            @autoreleasepool {
+                NSURLRequest *rq = [NSURLRequest requestWithURL:[NSURL URLWithString:[@"https://returnyoutubedislikeapi.com/votes?videoId=" stringByAppendingString:vid]] cachePolicy:NSURLRequestUseProtocolCachePolicy timeoutInterval:4];
+                NSData *dt = [NSURLConnection sendSynchronousRequest:rq returningResponse:nil error:nil];
+                id j = [dt length] ? [NSJSONSerialization JSONObjectWithData:dt options:0 error:nil] : nil;
+                id vc = [j isKindOfClass:[NSDictionary class]] ? j[@"viewCount"] : nil;
+                if ([vc respondsToSelector:@selector(longLongValue)] && [vc longLongValue] > 0) {
+                    long long n = [vc longLongValue];
+                    NSString *t = n == 1 ? @"1 view" : [TRFormatShortCount(n) stringByAppendingString:@" views"];
+                    @synchronized ([NSProcessInfo processInfo]) { TRViewsCache()[vid] = t; }
+                }
+            }
+        });
+    }
+    dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)));
+    dispatch_release(g);
+    int got = 0;
+    for (NSNumber *ix in need) {
+        NSUInteger i = [ix unsignedIntegerValue];
+        NSMutableDictionary *cv = [NSMutableDictionary dictionaryWithDictionary:related[i][@"compactVideoRenderer"]];
+        NSString *t = nil;
+        @synchronized ([NSProcessInfo processInfo]) { t = [[TRViewsCache()[cv[@"videoId"]] retain] autorelease]; }
+        if (![t length]) continue;
+        cv[@"viewCountText"] = TRSimpleText(t); cv[@"shortViewCountText"] = TRSimpleText(t);
+        related[i] = @{ @"compactVideoRenderer": cv };
+        got++;
+    }
+    NSLog(@"[TubeReplacer] related views: %d of %lu filled in from RYD", got, (unsigned long)[need count]);
+}
 static void TRTranslateWatchNextModern(NSMutableDictionary *r) {
     id tcol = TRDig(r, @[@"contents", @"twoColumnWatchNextResults"]);
     if (![tcol isKindOfClass:[NSDictionary class]]) return;
@@ -1693,6 +1812,7 @@ static void TRTranslateWatchNextModern(NSMutableDictionary *r) {
         if (sv) meta[@"shortViewCountText"] = sv;
         if (primary[@"dateText"]) meta[@"dateText"] = primary[@"dateText"];
     }
+    NSString *relDate16 = [primary isKindOfClass:[NSDictionary class]] ? TRTextOf(primary[@"relativeDateText"]) : nil; // "5 years ago" (16.x collapsed line)
     if ([secondary isKindOfClass:[NSDictionary class]]) {
         id d = secondary[@"attributedDescription"];
         NSString *content = [d isKindOfClass:[NSDictionary class]] ? d[@"content"] : nil;
@@ -1796,6 +1916,14 @@ static void TRTranslateWatchNextModern(NSMutableDictionary *r) {
         if (meta[@"videoId"]) slim[@"videoId"] = meta[@"videoId"];
         if (meta[@"title"]) slim[@"title"] = meta[@"title"];
         if ([sub length]) { slim[@"collapsedSubtitle"] = TRSimpleText(sub); slim[@"expandedSubtitle"] = TRSimpleText(sub); }
+        if (majorVersion() == 16) {
+            // 16.x: "32K views · 5 years ago" folded, "32,351 views · Dec 31, 2020" unfolded
+            NSString *sv16 = TRTextOf(meta[@"shortViewCountText"]) ?: views;
+            NSString *rd16 = [relDate16 length] ? relDate16 : date;
+            NSString *col = [sv16 length] && [rd16 length] ? [NSString stringWithFormat:@"%@ \u00B7 %@", sv16, rd16] : ([sv16 length] ? sv16 : rd16);
+            NSString *exp = [views length] && [date length] ? [NSString stringWithFormat:@"%@ \u00B7 %@", views, date] : col;
+            if ([col length]) { slim[@"collapsedSubtitle"] = TRSimpleText(col); slim[@"expandedSubtitle"] = TRSimpleText(exp); }
+        }
         if (meta[@"dateText"]) slim[@"dateText"] = meta[@"dateText"];
         if (meta[@"description"]) { slim[@"description"] = meta[@"description"]; slim[@"description_p"] = meta[@"description"]; }
         NSDictionary *own = [owner isKindOfClass:[NSDictionary class]] ? owner : nil;
@@ -1913,6 +2041,17 @@ static void TRTranslateWatchNextModern(NSMutableDictionary *r) {
             [stack addObjectsFromArray:[n allValues]];
         } else if ([n isKindOfClass:[NSArray class]]) [stack addObjectsFromArray:n];
     }
+    @try { TRBackfillRelatedViews(related); } @catch (NSException *e) {}
+    if (majorVersion() == 16) for (NSUInteger i = 0; i < [related count]; i++) {
+        NSDictionary *cv0 = related[i][@"compactVideoRenderer"];
+        if (![cv0 isKindOfClass:[NSDictionary class]] || ![cv0[@"videoId"] length]) continue;
+        NSMutableDictionary *cv = [NSMutableDictionary dictionaryWithDictionary:cv0];
+        if (!cv[@"viewCountText"] && cv[@"shortViewCountText"]) cv[@"viewCountText"] = cv[@"shortViewCountText"];
+        if (!cv[@"shortViewCountText"] && cv[@"viewCountText"]) cv[@"shortViewCountText"] = cv[@"viewCountText"];
+        if (!cv[@"menu"]) cv[@"menu"] = TRVideoMenu16(cv[@"videoId"]);
+        related[i] = @{ @"compactVideoRenderer": cv };
+        if (i == 0) NSLog(@"[TubeReplacer] 16.x related: first card views=%@ age=%@", TRTextOf(cv[@"shortViewCountText"]) ?: @"-", TRTextOf(cv[@"publishedTimeText"]) ?: @"-");
+    }
     {
         NSString *r0 = [related count] ? TRDig(related[0], @[@"compactVideoRenderer", @"videoId"]) : nil;
         NSLog(@"[TubeReplacer] watch next %@: %lu related, first %@", vid ?: @"-", (unsigned long)[related count], r0 ?: @"-");
@@ -1933,7 +2072,7 @@ static void TRTranslateWatchNextModern(NSMutableDictionary *r) {
     // 13.x draws compactVideoRenderer rows with the same cell as the other versions; the old "Up next" shelf with a vertical list never showed any rows
     if ([related count] && TRUsesSlimWatch()) {
         // 13.x: "Up next" header with the autoplay switch (a shelf must sit directly in the section list, like on 10.2x)
-        NSDictionary *tb = @{ @"isToggled": @YES, @"defaultText": TRSimpleText(@"Autoplay"), @"toggledText": TRSimpleText(@"Autoplay") };
+        NSDictionary *tb = @{ @"isToggled": @(!TRAutonavOff13()), @"defaultText": TRSimpleText(@"Autoplay"), @"toggledText": TRSimpleText(@"Autoplay") };
         [sections addObject:@{ @"shelfRenderer": @{ @"title": TRSimpleText(@"Up next"),
             @"autonavToggle": @{ @"toggleButtonRenderer": tb },
             @"content": @{ @"verticalListRenderer": @{ @"items": related } } } }];
@@ -1942,7 +2081,20 @@ static void TRTranslateWatchNextModern(NSMutableDictionary *r) {
     NSMutableDictionary *single = [NSMutableDictionary dictionaryWithObject:@{ @"results": @{ @"contents": sections } } forKey:@"results"];
     id pl = TRDig(tcol, @[@"playlist", @"playlist"]);
     if ([pl isKindOfClass:[NSDictionary class]]) single[@"playlist"] = @{ @"playlist": pl };
-    if (TRUsesSlimWatch() && [tcol[@"autoplay"] isKindOfClass:[NSDictionary class]]) single[@"autoplay"] = tcol[@"autoplay"];
+    if (TRUsesSlimWatch() && [tcol[@"autoplay"] isKindOfClass:[NSDictionary class]]) {
+        gTRWatchInPlaylist = [pl isKindOfClass:[NSDictionary class]];
+        id ap = tcol[@"autoplay"];
+        if (TRAutonavOff13()) { // 13.x with Autoplay off: no autoplay video, so nothing plays after this one
+            NSData *ad = [NSJSONSerialization dataWithJSONObject:ap options:0 error:nil];
+            NSMutableDictionary *am = ad ? [NSJSONSerialization JSONObjectWithData:ad options:NSJSONReadingMutableContainers error:nil] : nil;
+            NSMutableArray *sets = TRDig(am, @[@"autoplay", @"sets"]);
+            int removed = 0;
+            if ([sets isKindOfClass:[NSMutableArray class]]) for (id st in sets) if ([st isKindOfClass:[NSMutableDictionary class]] && st[@"autoplayVideo"]) { [st removeObjectForKey:@"autoplayVideo"]; removed++; }
+            if (am) ap = am;
+            NSLog(@"[TubeReplacer] 13.x autoplay off (setting %d, request %d): removed %d autoplay video(s)", gTRAutonavSetting, gTRReqAutonav, removed);
+        }
+        single[@"autoplay"] = ap;
+    }
     if (!TRUsesSlimWatch() && NSClassFromString(@"YTIAutoplayRenderer_AutoplaySet")) {
         // Autoplay / back / next: the app asks autoplay.sets[mode] for the endpoints (normal = 1, shuffle = 2, loop = 3, both = 4).
         // Inside a playlist they are the neighbours in the playlist panel; elsewhere (11.x+) the first suggestion.
@@ -1976,7 +2128,8 @@ static void TRTranslateWatchNextModern(NSMutableDictionary *r) {
                 NSDictionary *n = nextEp ?: (loop ? firstEp : nil), *p = prevEp ?: (loop ? lastEp : nil);
                 NSMutableDictionary *set = [NSMutableDictionary dictionaryWithObject:md forKey:@"mode"];
                 // outside a playlist the next suggestion only autoplays when the app's autoplay switch is on
-                BOOL autoOK = cur >= 0 || gTRAutoplayOn != 0;
+                BOOL autoOK = cur >= 0 || (gTRAutoplayOn != 0 && gTRAutonavSetting != 3 && !(majorVersion() <= 13 && gTRReqAutonav == 3));
+                if (majorVersion() <= 13 && cur < 0) NSLog(@"[TubeReplacer] %d.x autoplay: app says autonavState %d -> %@", (int)majorVersion(), gTRReqAutonav, autoOK ? @"next video autoplays" : @"no autoplay video");
                 if (n) { if (autoOK) set[@"autoplayVideo"] = n; if (cur >= 0) set[@"nextButtonVideo"] = n; }
                 if (p && cur >= 0) set[@"previousButtonVideo"] = p;
                 [sets addObject:set];
@@ -2003,6 +2156,45 @@ static void TRTranslateWatchNextModern(NSMutableDictionary *r) {
             r[@"playerOverlays"] = po2;
         }
     }
+    if (TRUsesSlimWatch() && majorVersion() <= 15) @try {
+        // 13.x: the "Up next" popup at the end of a video is the player overlay's playerOverlayAutoplayRenderer; without one (or with
+        // no countdown) the app jumps to the next video right away. Fill it in from the first suggestion and give it a countdown.
+        NSDictionary *cv = [related count] ? related[0][@"compactVideoRenderer"] : nil;
+        NSData *pd = [r[@"playerOverlays"] isKindOfClass:[NSDictionary class]] ? [NSJSONSerialization dataWithJSONObject:r[@"playerOverlays"] options:0 error:nil] : nil;
+        NSMutableDictionary *po = (pd ? [NSJSONSerialization JSONObjectWithData:pd options:NSJSONReadingMutableContainers error:nil] : nil) ?: [NSMutableDictionary dictionary];
+        NSMutableDictionary *por = [po[@"playerOverlayRenderer"] isKindOfClass:[NSMutableDictionary class]] ? po[@"playerOverlayRenderer"] : [NSMutableDictionary dictionary];
+        po[@"playerOverlayRenderer"] = por;
+        NSMutableDictionary *ar = [TRDig(por, @[@"autoplay", @"playerOverlayAutoplayRenderer"]) isKindOfClass:[NSMutableDictionary class]] ? TRDig(por, @[@"autoplay", @"playerOverlayAutoplayRenderer"]) : nil;
+        BOOL built = NO;
+        if (ar) NSLog(@"[TubeReplacer] 13.x Up next popup: the web's has keys %@", [[ar allKeys] componentsJoinedByString:@","]);
+        if (!ar && [cv isKindOfClass:[NSDictionary class]] && cv[@"navigationEndpoint"]) { // none from the web: build one (2.0.556 always built one and crashed)
+            ar = [NSMutableDictionary dictionary]; built = YES;
+            ar[@"title"] = TRSimpleText(@"Up next");
+            if (cv[@"title"]) ar[@"videoTitle"] = cv[@"title"];
+            if (cv[@"shortBylineText"] ?: cv[@"longBylineText"]) ar[@"byline"] = cv[@"shortBylineText"] ?: cv[@"longBylineText"];
+            if (cv[@"thumbnail"]) ar[@"background"] = cv[@"thumbnail"];
+            ar[@"nextEndpoint"] = cv[@"navigationEndpoint"];
+            por[@"autoplay"] = [NSMutableDictionary dictionaryWithObject:ar forKey:@"playerOverlayAutoplayRenderer"];
+        }
+        if (ar) {
+            if ([ar[@"countDownSecs"] intValue] < 8) ar[@"countDownSecs"] = @8;
+            if (!ar[@"cancelText"]) ar[@"cancelText"] = TRSimpleText(@"Cancel");
+            if (!ar[@"pauseText"]) ar[@"pauseText"] = TRSimpleText(@"Autoplay is paused");
+            if (!ar[@"title"]) ar[@"title"] = TRSimpleText(@"Up next");
+            if (!ar[@"nextEndpoint"] && cv[@"navigationEndpoint"]) ar[@"nextEndpoint"] = cv[@"navigationEndpoint"];
+            for (NSArray *bt in @[ @[@"nextButton", @"Play now"], @[@"cancelButton", @"Cancel"] ]) {
+                NSMutableDictionary *br = [TRDig(ar, @[bt[0], @"buttonRenderer"]) isKindOfClass:[NSMutableDictionary class]] ? TRDig(ar, @[bt[0], @"buttonRenderer"]) : nil;
+                if (!br) { br = [NSMutableDictionary dictionary]; ar[bt[0]] = [NSMutableDictionary dictionaryWithObject:br forKey:@"buttonRenderer"]; }
+                if (!TRTextOf(br[@"text"])) br[@"text"] = TRSimpleText(bt[1]);
+                if ([bt[0] isEqualToString:@"nextButton"] && !br[@"navigationEndpoint"] && ar[@"nextEndpoint"]) br[@"navigationEndpoint"] = ar[@"nextEndpoint"];
+            }
+            r[@"playerOverlays"] = po;
+        }
+        NSMutableDictionary *ap = [single[@"autoplay"] isKindOfClass:[NSDictionary class]] ? [[single[@"autoplay"] mutableCopy] autorelease] : nil;
+        NSMutableDictionary *ai = [ap[@"autoplay"] isKindOfClass:[NSDictionary class]] ? [[ap[@"autoplay"] mutableCopy] autorelease] : nil;
+        if (ai && [ai[@"countDownSecs"] intValue] < 8) { ai[@"countDownSecs"] = @8; ap[@"autoplay"] = ai; single[@"autoplay"] = ap; }
+        NSLog(@"[TubeReplacer] 13.x Up next popup: %@ (countdown %@s)", ar ? (built ? @"built from the first suggestion" : @"from the web") : @"none", ar[@"countDownSecs"] ?: @"-");
+    } @catch (NSException *e) {}
     {
         NSDictionary *lc = r[kTRRawLiveChatKey];
         if (lc && NSClassFromString(@"YTIGetLiveChatRequest")) TRAddLiveChat(r, single, lc);
@@ -2083,6 +2275,22 @@ static NSDictionary *TRFlattenChannelTab(NSDictionary *tab) {
         for (NSDictionary *c in cs) {
             NSDictionary *shelf = c[@"shelfRenderer"];
             if (!shelf) {
+                if (c[@"channelVideoPlayerRenderer"] && majorVersion() == 16) {
+                    // 16.x Home tab: the channel's featured video first (thumbnail, title, views and age)
+                    NSDictionary *fv = c[@"channelVideoPlayerRenderer"];
+                    NSString *fid = [fv[@"videoId"] isKindOfClass:[NSString class]] ? fv[@"videoId"] : nil;
+                    if ([fid length]) {
+                        NSMutableDictionary *cv = [NSMutableDictionary dictionaryWithDictionary:@{ @"videoId": fid,
+                            @"thumbnail": @{ @"thumbnails": @[ @{ @"url": [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/mqdefault.jpg", fid], @"width": @320, @"height": @180 } ] },
+                            @"navigationEndpoint": @{ @"watchEndpoint": @{ @"videoId": fid } } }];
+                        if (fv[@"title"]) cv[@"title"] = fv[@"title"];
+                        if (fv[@"viewCountText"]) { cv[@"viewCountText"] = fv[@"viewCountText"]; cv[@"shortViewCountText"] = fv[@"viewCountText"]; }
+                        if (fv[@"publishedTimeText"]) cv[@"publishedTimeText"] = fv[@"publishedTimeText"];
+                        [flat insertObject:@{ @"compactVideoRenderer": cv } atIndex:0];
+                        NSLog(@"[TubeReplacer] channel Home: featured video %@ first", fid);
+                    }
+                    continue;
+                }
                 if (c[@"channelVideoPlayerRenderer"]) continue;
                 [flat addObject:c]; continue;
             }
@@ -2572,6 +2780,7 @@ static void TRFillTeasers(NSDictionary *page, void (^done)(NSDictionary *page)) 
 // opening the comments in an engagement panel, instead of the threads under the related videos
 static NSString *const kTRCommentsPanel = @"engagement-panel-comments-section";
 static NSString *gTRCommentsPanelID = nil; // the comments panel's identifier on the current watch page
+static NSDictionary *gTRCommentsPanelJSON = nil; // that panel (engagementPanelSectionListRenderer): 16.x only opens a panel the show command carries
 static NSDictionary *TRWithCommentsPanel(NSDictionary *norm, NSDictionary *page, NSString *count) {
     NSArray *threads = page[@"contents"];
     NSMutableDictionary *r = [[norm mutableCopy] autorelease];
@@ -2598,6 +2807,8 @@ static NSDictionary *TRWithCommentsPanel(NSDictionary *norm, NSDictionary *page,
     h[@"showSeparator"] = @YES; h[@"sectionIdentifier"] = @"tr-comments-teaser";
     NSDictionary *hdr = @{ @"commentsHeaderRenderer": h };
     NSUInteger at = MIN((NSUInteger)1, [secs count]); // right under the header
+    for (NSUInteger i = 0; i < MIN((NSUInteger)3, [secs count]); i++) // 16.x can carry the header twice (section + item): under the last of them
+        if (TRFindKey(secs[i], @"slimVideoMetadataRenderer", 0) || TRFindKey(secs[i], @"slimVideoMetadataSectionRenderer", 0)) at = i + 1;
     // a plain item section (the "comments-entry-point" identifier hands the section to the app's Elements teaser, which draws nothing)
     // the comments header is only a section *header* type (YTIItemSectionHeaderSupportedRenderers), not an item
     [secs insertObject:@{ @"itemSectionRenderer": @{ @"header": hdr, @"contents": @[] } } atIndex:at];
@@ -2641,6 +2852,13 @@ static NSDictionary *TRWithCommentsPanel(NSDictionary *norm, NSDictionary *page,
         [gTRCommentsPanelID release]; gTRCommentsPanelID = [kTRCommentsPanel copy];
     }
     NSLog(@"[TubeReplacer] watch: panels %@, comments %@ (%@)", ids, gTRCommentsPanelID, merged ? @"the web's" : @"built");
+    for (id pn in panels) {
+        NSDictionary *ep = [pn isKindOfClass:[NSDictionary class]] ? pn[@"engagementPanelSectionListRenderer"] : nil;
+        if ([ep isKindOfClass:[NSDictionary class]] && [[ep[@"panelIdentifier"] description] isEqualToString:gTRCommentsPanelID]) {
+            @synchronized ([NSProcessInfo processInfo]) { [gTRCommentsPanelJSON release]; gTRCommentsPanelJSON = [ep retain]; }
+            break;
+        }
+    }
     r[@"engagementPanels"] = panels;
     NSLog(@"[TubeReplacer] watch: comments teaser + panel (%lu thread(s), %@)", (unsigned long)[threads count], count ?: @"-");
     return r;
@@ -2981,6 +3199,10 @@ static NSDictionary *TRNormalizeResponse(NSDictionary *json) {
                                     NSLog(@"[TubeReplacer] channel header: live ring (%@)", we ? @"opens the stream" : @"no stream link");
                                 }
                             }
+                            if (majorVersion() == 16) {
+                                // 16.x header: picture, name, "N subscribers", SUBSCRIBE (no @handle, no video count, no tagline)
+                                [c4 removeObjectForKey:@"channelHandleText"]; [c4 removeObjectForKey:@"videosCountText"];
+                            } else
                             if (TRPrePillEra()) {
                                 // 16.x - 17.32 header: "N subscribers · N videos" under the name, then the description's first line with a chevron
                                 NSString *st = TRTextOf(c4[@"subscriberCountText"]), *vt = TRTextOf(c4[@"videosCountText"]);
@@ -3134,6 +3356,7 @@ static void TRBigCardsIn(id n, int depth) {
                 if (!cv[@"channelThumbnail"]) { static int nl = 0; if (nl++ < 3) NSLog(@"[TubeReplacer] big cards: card has no channel picture, keys: %@", [[cv allKeys] componentsJoinedByString:@","]); }
                 if (cv[@"navigationEndpoint"]) w[@"navigationEndpoint"] = cv[@"navigationEndpoint"];
                 if (cv[@"thumbnailOverlays"]) w[@"thumbnailOverlays"] = cv[@"thumbnailOverlays"];
+                if (majorVersion() == 16 && !w[@"menu"]) { NSDictionary *mm = TRVideoMenu16(w[@"videoId"]); if (mm) w[@"menu"] = mm; } // the card's ⋮
                 a[i] = @{ @"videoWithContextRenderer": w };
             } else if (majorVersion() >= 17 && NSClassFromString(@"YTRadioRendererCell") && [e isKindOfClass:[NSDictionary class]]
                        && [e[@"compactPlaylistRenderer"] isKindOfClass:[NSDictionary class]] && [e[@"compactPlaylistRenderer"][@"playlistId"] hasPrefix:@"RD"]) {
@@ -3159,6 +3382,7 @@ static void TRBigCardsIn(id n, int depth) {
     }
     if ([n isKindOfClass:[NSMutableDictionary class]]) for (id k in [(NSDictionary *)n allKeys]) TRBigCardsIn(n[k], depth + 1);
 }
+static BOOL TRIsPad(void);
 static NSDictionary *TRBigCardsOnly(NSDictionary *norm) {
     @try {
         NSData *jd = [NSJSONSerialization dataWithJSONObject:norm options:0 error:nil];
@@ -3171,7 +3395,9 @@ static NSDictionary *TRBigCardsOnly(NSDictionary *norm) {
 static BOOL TRIsPad(void) { return [[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad; }
 // iPad v11/v12 draw the home feed as titled shelves holding a 3-column grid of video cards (shelfRenderer > gridRenderer > gridVideoRenderer)
 // iPad v11-v13 home: horizontal shelves (see TRHShelfHome); the other feeds keep the titled grid
-static BOOL TRWantsGridShelves(void) { return TRIsPad() && majorVersion() >= 11; }
+// iPad 16.x: the home / subscriptions feeds are the same big cards as on phones (picture, channel picture, title, "channel · views · age", ⋮),
+// laid out in columns by the app, under the filter chips; no titled "Recommended" shelf
+static BOOL TRWantsGridShelves(void) { return TRIsPad() && majorVersion() >= 11; } // 16.x: the shelves have no title (the column shelf of big cards drew nothing)
 static BOOL TRWantsHShelves(void) { return TRIsPad() && majorVersion() >= 11 && majorVersion() <= 13; }
 static BOOL TRWantsBigCards(void) {
     if (majorVersion() < 11) return NO;
@@ -3212,14 +3438,24 @@ static NSDictionary *TRGridShelves(NSDictionary *norm) {
                             if ([wide count]) cv[@"thumbnail"] = @{ @"thumbnails": wide };
                         }
                         if (majorVersion() == 12) { cv[@"isNarrow"] = @YES; [vids addObject:@{ @"gridNarrowVideoRenderer": cv }]; } // v12's narrow card: smaller thumbnails, more columns
-                        else [vids addObject:@{ @"gridVideoRenderer": cv }];
+                        else {
+                            if (majorVersion() == 16 && !cv[@"menu"]) { NSDictionary *mm = TRVideoMenu16(cv[@"videoId"]); if (mm) cv[@"menu"] = mm; } // the card's ⋮
+                            if (majorVersion() == 16 && !cv[@"thumbnailOverlays"] && [TRTextOf(cv[@"lengthText"]) length]) // the duration badge
+                                cv[@"thumbnailOverlays"] = @[ @{ @"thumbnailOverlayTimeStatusRenderer": @{ @"text": TRSimpleText(TRTextOf(cv[@"lengthText"])), @"style": @"DEFAULT" } } ];
+                            [vids addObject:@{ @"gridVideoRenderer": cv }];
+                        }
                     } else [rest addObject:it];
                 }
                 if ([vids count] < 3) { [outSecs addObject:sec]; continue; }
-                NSUInteger per = 12, n = 0;
+                NSUInteger per = majorVersion() == 16 ? [vids count] : 12, n = 0;
                 for (NSUInteger i = 0; i < [vids count]; i += per, n++) {
                     NSArray *chunk = [vids subarrayWithRange:NSMakeRange(i, MIN(per, [vids count] - i))];
-                    NSDictionary *shelf = @{ @"title": TRSimpleText(n == 0 ? (gTRGridTitle ?: @"Recommended") : @"More videos"),
+                    // 16.x: no shelf title, cards with page margins and gaps between them, 3 across in landscape / 2 in portrait (as the real app)
+                    NSDictionary *shelf = majorVersion() == 16 ? @{ @"hideHeader": @YES, @"content": @{ @"gridRenderer": @{ @"items": chunk,
+                            @"gridSpacingOverrideData": @{ @"largeFormFactorPortraitPageMargin": @24, @"largeFormFactorLandscapePageMargin": @24,
+                                @"largeFormFactorPortraitInteritemSpacing": @16, @"largeFormFactorLandscapeInteritemSpacing": @16 },
+                            @"gridColumnOverrideData": @{ @"largeFormFactorPortraitNumColumns": @2, @"largeFormFactorLandscapeNumColumns": @3 } } } }
+                        : @{ @"title": TRSimpleText(n == 0 ? (gTRGridTitle ?: @"Recommended") : @"More videos"),
                         @"content": @{ @"gridRenderer": @{ @"items": chunk } } };
                     // the shelf must be a section of its own: YTShelfSectionController (v11/v12) lays a gridRenderer out in columns and draws the title header.
                     // Inside an item section it is only a cell, which draws no grid (v12 showed nothing).
@@ -3246,6 +3482,8 @@ static NSDictionary *TRChipsForApp(NSDictionary *chips, NSString *selTok) {
     NSMutableArray *out = [NSMutableArray array];
     for (NSDictionary *c in chips[@"contents"]) {
         NSDictionary *cr = [c isKindOfClass:[NSDictionary class]] ? c[@"chipCloudChipRenderer"] : nil;
+        { NSString *ct = TRTextOf(cr[@"text"]) ?: TRTextOf(TRFindKey(c, @"text", 0));
+          if ([ct isEqualToString:@"Custom feed"]) continue; } // the web's feed editor: the apps have nothing to open it with
         if (!cr) { [out addObject:c]; continue; }
         NSMutableDictionary *m = [[cr mutableCopy] autorelease];
         NSString *tok = TRChipToken(cr);
@@ -3276,7 +3514,7 @@ static NSDictionary *TRWrapSingleColumn(NSDictionary *n) {
     if (![c isKindOfClass:[NSDictionary class]] || c[@"singleColumnBrowseResultsRenderer"] || ![c[@"sectionListRenderer"] isKindOfClass:[NSDictionary class]]) return n;
     NSMutableDictionary *m = [[n mutableCopy] autorelease];
     id slr = c[@"sectionListRenderer"];
-    if (majorVersion() >= 17 && ![slr[@"header"] isKindOfClass:[NSDictionary class]]) {
+    if (majorVersion() >= 16 && ![slr[@"header"] isKindOfClass:[NSDictionary class]]) {
         // the filter chips above the home feed (All / Music / Games ...): the web page carries them as feedFilterChipBarRenderer
         id chips = gTRHomeChips ?: TRFindKey(n, @"feedFilterChipBarRenderer", 0);
         if ([chips isKindOfClass:[NSDictionary class]] && [chips[@"contents"] count]) {
@@ -3323,6 +3561,64 @@ static NSArray *TRVideosOf(NSDictionary *tn) {
     NSMutableArray *vs = [NSMutableArray array], *out = [NSMutableArray array];
     TRCollectKey(tn, @"compactVideoRenderer", vs, 0);
     for (id v in vs) if ([v isKindOfClass:[NSDictionary class]] && [v[@"videoId"] length]) [out addObject:v];
+    return out;
+}
+// ---- subscriptions strip dots: a channel gets the blue dot when it uploaded in the last two days and the person has not opened
+// the channel since; the live marker when the feed shows it live. Visits are remembered per channel.
+static NSString *kTRChanVisitKey = @"TRSubsChanVisit";
+static NSMutableSet *TRLiveStripCids(void) { static NSMutableSet *s = nil; static dispatch_once_t o; dispatch_once(&o, ^{ s = [[NSMutableSet alloc] init]; }); return s; }
+static void TRNoteChannelVisit(NSString *cid) {
+    if (![cid hasPrefix:@"UC"]) return;
+    @try {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        NSMutableDictionary *d = [NSMutableDictionary dictionaryWithDictionary:[ud dictionaryForKey:kTRChanVisitKey] ?: @{}];
+        d[cid] = @([[NSDate date] timeIntervalSince1970]);
+        if ([d count] > 400) [d removeAllObjects];
+        [ud setObject:d forKey:kTRChanVisitKey];
+    } @catch (NSException *e) {}
+}
+// "3 hours ago" / "Streamed 2 days ago" -> seconds (-1 when unknown)
+static double TRAgeSeconds(NSString *t) {
+    if (![t length]) return -1;
+    NSScanner *sc = [NSScanner scannerWithString:[t lowercaseString]];
+    NSCharacterSet *digits = [NSCharacterSet decimalDigitCharacterSet];
+    [sc scanUpToCharactersFromSet:digits intoString:NULL];
+    double n = 0; if (![sc scanDouble:&n]) return -1;
+    NSString *rest = [[t lowercaseString] substringFromIndex:[sc scanLocation]];
+    double unit = 0;
+    if ([rest rangeOfString:@"sec"].location != NSNotFound) unit = 1;
+    else if ([rest rangeOfString:@"min"].location != NSNotFound) unit = 60;
+    else if ([rest rangeOfString:@"hour"].location != NSNotFound) unit = 3600;
+    else if ([rest rangeOfString:@"day"].location != NSNotFound) unit = 86400;
+    else if ([rest rangeOfString:@"week"].location != NSNotFound) unit = 7 * 86400;
+    else if ([rest rangeOfString:@"month"].location != NSNotFound) unit = 30 * 86400;
+    else if ([rest rangeOfString:@"year"].location != NSNotFound) unit = 365 * 86400;
+    return unit ? n * unit : -1;
+}
+static NSDictionary *TRStripStatuses(NSDictionary *norm) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    @try {
+        NSDictionary *visits = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kTRChanVisitKey];
+        double now = [[NSDate date] timeIntervalSince1970];
+        for (NSDictionary *v in TRVideosOf(norm)) {
+            id runs = TRDig(v, @[@"shortBylineText", @"runs"]) ?: TRDig(v, @[@"longBylineText", @"runs"]) ?: TRDig(v, @[@"ownerText", @"runs"]);
+            NSString *cid = ([runs isKindOfClass:[NSArray class]] && [runs count]) ? TRDig(runs[0], @[@"navigationEndpoint", @"browseEndpoint", @"browseId"]) : nil;
+            if (![cid length]) cid = TRDig(v, @[@"channelThumbnail", @"channelThumbnailWithLinkRenderer", @"navigationEndpoint", @"browseEndpoint", @"browseId"]);
+            if (![cid hasPrefix:@"UC"]) continue;
+            NSString *blob = [[NSString stringWithFormat:@"%@ %@", v[@"badges"] ?: @"", v[@"thumbnailOverlays"] ?: @""] uppercaseString];
+            BOOL live = [blob rangeOfString:@"LIVE_NOW"].location != NSNotFound || [blob rangeOfString:@"STYLE = LIVE"].location != NSNotFound
+                || [blob rangeOfString:@"\"LIVE\""].location != NSNotFound || [[TRTextOf(v[@"viewCountText"]) lowercaseString] rangeOfString:@"watching"].location != NSNotFound;
+            if (live) { out[cid] = @"CHANNEL_STATUS_LIVE"; continue; }
+            if (out[cid]) continue;
+            NSString *pt = TRTextOf(v[@"publishedTimeText"]);
+            double age = TRAgeSeconds(pt);
+            if (age < 0 || age > 2 * 86400) continue;
+            double visit = [visits[cid] doubleValue];
+            if (visit > 0 && visit > now - age) continue; // opened the channel after this upload
+            if ([v[@"isWatched"] boolValue] || [[blob lowercaseString] rangeOfString:@"resumeplayback"].location != NSNotFound) continue;
+            out[cid] = @"CHANNEL_STATUS_UNREAD";
+        }
+    } @catch (NSException *e) {}
     return out;
 }
 static void TRFetchShelfFeeds(void) {
@@ -3776,7 +4072,8 @@ static void TRInlineChannelTabs(NSDictionary *norm, NSDictionary *aboutVM, void 
         NSMutableDictionary *tr = [[t[@"tabRenderer"] mutableCopy] autorelease];
         if (![tr isKindOfClass:[NSMutableDictionary class]]) continue;
         NSString *title = [tr[@"title"] isKindOfClass:[NSString class]] ? tr[@"title"] : @"";
-        if ([title isEqualToString:@"Shorts"] && !TRHasShorts()) continue; // short-form items can't be shown by apps without the Shorts player
+        if ([title isEqualToString:@"Shorts"] && (!TRHasShorts() || majorVersion() <= 16)) continue; // no Shorts player, or (16.x) channels had no Shorts tab yet
+        if (majorVersion() <= 16 && ([title isEqualToString:@"Live"] || [title isEqualToString:@"Releases"] || [title isEqualToString:@"Podcasts"] || [title isEqualToString:@"Store"] || [title isEqualToString:@"Courses"])) continue; // tabs the 16.x channel page never had
         [work addObject:tr];
         if ([tr[@"content"] isKindOfClass:[NSDictionary class]]) continue;
         NSDictionary *be = TRDig(tr, @[@"endpoint", @"browseEndpoint"]);
@@ -4088,9 +4385,12 @@ static NSDictionary *TRSyntheticGuide(void) {
                 NSLog(@"[TubeReplacer] shorts tab: no seed short yet, showing the list");
                 addPivot(@"Shorts", kTRShortsBrowseId, TRIconNamed(@[@"TAB_SHORTS", @"SHORTS_DESTINATION", @"YOUTUBE_SHORTS_FILL_24"], 67, @"shorts"), NO);
             }
+        } else if (majorVersion() == 14 || majorVersion() == 15) {
+            // 14.x - 15.29 had an Explore tab here (compass icon); it opens the same trending list
+            addPivot(@"Explore", TRTrendingBrowseId(), TRIconNamed(@[@"TAB_EXPLORE", @"EXPLORE"], 67, @"explore"), NO);
         } else addPivot(@"Trending", TRTrendingBrowseId(), 67, NO);
         BOOL dotOnActivity = majorVersion() >= 13 && majorVersion() <= 14;
-        if (majorVersion() >= 17) { // 15.x/16.x: no create button (asked to leave it out)
+        if (majorVersion() >= 16) { // 15.x: no create button (asked to leave it out); 16.x has it (Home, Explore, +, Subscriptions, Library)
             // the "+" create button in the middle of the tab bar: opens the app's create sheet (creationEntryEndpoint);
             // 17.x+ have the icon-only item type for it, older apps get a plain item with no title
             int plus = TRIconNamed(@[@"CREATION_TAB_LARGE", @"CREATION_TAB", @"ADD_CIRCLE_OUTLINE", @"ADD_CIRCLE", @"ADD"], 0, @"create tab");
@@ -4104,10 +4404,11 @@ static NSDictionary *TRSyntheticGuide(void) {
                 if (ic) br[@"icon"] = @{ @"iconType": @(ic) };
                 return @{ @"buttonRenderer": br };
             };
-            [cbtn addObject:cb(@"Upload a video", @[@"UPLOAD", @"VIDEO_UPLOAD", @"FILE_UPLOAD", @"CLOUD_UPLOAD"], @{ @"uploadEndpoint": @{ @"hack": @YES } })];
+            // as the app's own sheet: Video, Live, Post
+            [cbtn addObject:cb(@"Video", @[@"MY_VIDEOS", @"VIDEO_YOUTUBE", @"UPLOAD", @"VIDEO_UPLOAD", @"FILE_UPLOAD"], @{ @"uploadEndpoint": @{ @"hack": @YES } })];
+            [cbtn addObject:cb(@"Live", @[@"LIVE", @"BROADCAST", @"LIVE_TV", @"VIDEO_CAMERA"], @{ @"liveCreationEndpoint": @{ @"hack": @YES } })];
             if ([gTRMyChannel length])
-                [cbtn addObject:cb(@"Create a post", @[@"CREATE_POST", @"POST", @"EDIT", @"CREATE"], @{ @"browseEndpoint": @{ @"browseId": gTRMyChannel, @"params": @"EgVwb3N0c_IGBAoCSgA=" } })];
-            [cbtn addObject:cb(@"Go live", @[@"LIVE", @"LIVE_TV", @"BROADCAST", @"VIDEO_CAMERA"], @{ @"liveCreationEndpoint": @{ @"hack": @YES } })];
+                [cbtn addObject:cb(@"Post", @[@"CREATE_POST", @"EDIT", @"POST", @"CREATE"], @{ @"browseEndpoint": @{ @"browseId": gTRMyChannel, @"params": @"EgVwb3N0c_IGBAoCSgA=" } })];
             NSDictionary *cep = @{ @"creationEntryEndpoint": @{ @"hack": @YES, @"buttonSheetSupportedRenderers": @{ @"buttonSheetRenderer": @{
                 @"title": TRSimpleText(@"Create"), @"buttons": cbtn } } } };
             NSMutableDictionary *pit = [NSMutableDictionary dictionaryWithDictionary:@{ @"pivotIdentifier": @"FEuploads", @"navigationEndpoint": cep,
@@ -4158,12 +4459,17 @@ static NSDictionary *TRSyntheticGuide(void) {
         NSDictionary *cam = @{ @"buttonRenderer": @{ @"icon": @{ @"iconType": @141 }, @"navigationEndpoint": @{ @"cameraEndpoint": @{ @"hack": @YES } },
             @"accessibility": @{ @"label": @"Record" }, @"accessibilityData": @{ @"accessibilityData": @{ @"label": @"Record" } } } };
         NSMutableArray *tbBtns = [NSMutableArray arrayWithObjects:cam, @{ @"topbarMenuButtonRenderer": btn }, nil];
-        if (majorVersion() >= 17) { // 15.x/16.x drop such a button (and get no bell)
-            // notifications bell in the top bar (opens the notifications page)
-            NSDictionary *bell = @{ @"buttonRenderer": @{ @"icon": @{ @"iconType": @(majorVersion() >= 16 ? TRModernIcon(@"TAB_ACTIVITY", 355, 29) : TRIconNamed(@[@"NOTIFICATIONS_NONE", @"NOTIFICATIONS", @"NOTIFICATIONS_INBOX"], 29, @"bell")) },
+        if (majorVersion() >= 15 && majorVersion() <= 19) {
+            // 15.x - 19.x: the app's own bell. -[YTHeaderViewController loadTopbar:] takes a topbarButtonRenderer holding a
+            // buttonRenderer as the notifications button (_notificationButton, drawn with +[YTUIResources bellOutline])
+            if (majorVersion() <= 16) [tbBtns removeObject:cam]; // 15.x/16.x: the bell takes the camera's place
+            // no style: STYLE_DEFAULT gives the button a filled round background (the white circle the bell sat in);
+            // no icon on 15.x/16.x (they have no image for the bell icon types); TopbarBell puts the app's bell image back
+            NSMutableDictionary *br = [NSMutableDictionary dictionaryWithDictionary:@{
                 @"navigationEndpoint": @{ @"browseEndpoint": @{ @"browseId": @"FEnotifications_inbox" } },
-                @"accessibility": @{ @"label": @"Notifications" }, @"accessibilityData": @{ @"accessibilityData": @{ @"label": @"Notifications" } } } };
-            [tbBtns insertObject:bell atIndex:0];
+                @"accessibility": @{ @"label": @"Notifications" }, @"accessibilityData": @{ @"accessibilityData": @{ @"label": @"Notifications" } } }];
+            if (majorVersion() >= 17) br[@"icon"] = @{ @"iconType": @(TRModernIcon(@"TAB_ACTIVITY", 355, 29)) };
+            [tbBtns insertObject:@{ @"topbarButtonRenderer": @{ @"buttonRenderer": @{ @"buttonRenderer": br } } } atIndex:0];
         }
         [items addObject:@{ @"mobileTopbarRenderer": @{ @"buttons": tbBtns } }];
     }
@@ -4693,6 +4999,37 @@ void TRFetchChannelJSON(NSString *channelID, void (^cb)(NSDictionary *json)) {
     });
 }
 
+// the channel's banner for the 2.x apps (they ask a GData branding feed that is gone): from the web channel page, cropped like
+// the old Data API's bannerMobileImageUrl (640, phones) / bannerTabletImageUrl (1138, tablets)
+void TRFetchChannelBanner(NSString *channelID, void (^cb)(NSURL *url)) {
+    void (^done)(NSURL *) = [[cb copy] autorelease];
+    TRFetchChannelJSON(channelID, ^(NSDictionary *j) {
+        NSString *src = nil;
+        @try {
+            NSArray *bn = TRImageSources(TRDig(TRFindKey(j ?: @{}, @"imageBannerViewModel", 0), @[@"image", @"sources"]));
+            if (![bn count]) {
+                NSDictionary *c4 = TRFindKey(j ?: @{}, @"c4TabbedHeaderRenderer", 0);
+                id b = c4[@"mobileBanner"] ?: c4[@"banner"] ?: c4[@"tvBanner"];
+                bn = [b isKindOfClass:[NSDictionary class]] ? b[@"thumbnails"] : nil;
+            }
+            // the web page's own banner links work as they are (a rewritten size / crop answers HTTP 400): the smallest one that is
+            // still wide enough for the device
+            BOOL pad = [[UIDevice currentDevice] respondsToSelector:@selector(userInterfaceIdiom)] && [[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad;
+            double want = pad ? 1138 : 640, bestW = 0;
+            for (id t in bn) {
+                if (![t isKindOfClass:[NSDictionary class]] || ![t[@"url"] length]) continue;
+                double w = [t[@"width"] doubleValue];
+                BOOL better = !src || (w >= want && (bestW < want || w < bestW)) || (bestW < want && w > bestW);
+                if (better) { src = t[@"url"]; bestW = w; }
+            }
+        } @catch (NSException *e) {}
+        if ([src hasPrefix:@"//"]) src = [@"https:" stringByAppendingString:src];
+        NSURL *url = [src length] ? [NSURL URLWithString:src] : nil;
+        NSLog(@"[TubeReplacer] channel %@ banner: %@", channelID, url ?: @"none");
+        done(url);
+    });
+}
+
 // ---- captions for the old apps -------------------------------------------------------------
 // The timedtext URLs of the player response need a proof-of-origin token these apps cannot make,
 // so the caption file would come back empty. The web client's transcript (get_transcript) needs no
@@ -4769,6 +5106,8 @@ static BOOL TRHasVideos(id n, int depth) {
 }
 
 
+static NSDictionary *TRSquarePlaylistThumbs(NSDictionary *it);
+static BOOL gTRLibSortAZ = NO;
 static NSDictionary *TRLibraryPage(NSDictionary *norm) {
     @try {
         TRWaitIdentity();
@@ -4784,6 +5123,101 @@ static NSDictionary *TRLibraryPage(NSDictionary *norm) {
             if (!sl) return norm;
             tab = [NSMutableDictionary dictionaryWithObjectsAndKeys:@{ @"sectionListRenderer": sl }, @"content", @YES, @"selected", nil];
             mn[@"contents"] = @{ @"singleColumnBrowseResultsRenderer": @{ @"tabs": @[ @{ @"tabRenderer": tab } ] } };
+        }
+        if (majorVersion() == 16 || majorVersion() == 13) {
+            // 16.x Library (as the real app): History / Your videos, then "Playlists": Watch Later, Liked videos and the account's
+            // playlists, newest first. Phones keep the "Recent" row of watched videos on top; the iPad lists only the links.
+            NSArray *old16 = TRDig(tab, @[@"content", @"sectionListRenderer", @"contents"]);
+            NSMutableArray *pls = [NSMutableArray array];
+            TRCollectKey(old16 ?: @[], @"compactPlaylistRenderer", pls, 0);
+            NSString *wlCount = nil, *llCount = nil;
+            NSMutableArray *mine = [NSMutableArray array]; NSMutableSet *seen = [NSMutableSet set];
+            for (NSDictionary *pr in pls) {
+                if (![pr isKindOfClass:[NSDictionary class]]) continue;
+                NSString *pid = [pr[@"playlistId"] description];
+                NSString *cnt = TRTextOf(pr[@"videoCountText"]) ?: TRTextOf(pr[@"videoCountShortText"]);
+                if ([pid isEqualToString:@"WL"]) { wlCount = cnt; continue; }
+                if ([pid isEqualToString:@"LL"]) { llCount = cnt; continue; }
+                if (![pid length] || [seen containsObject:pid]) continue;
+                [seen addObject:pid];
+                [mine addObject:TRSquarePlaylistThumbs(@{ @"compactPlaylistRenderer": pr })];
+            }
+            if (majorVersion() == 13 && gTRLibSortAZ) [mine sortUsingComparator:^NSComparisonResult(id a, id b) {
+                NSString *ta = TRTextOf(TRDig(a, @[@"compactPlaylistRenderer", @"title"])) ?: @"", *tb = TRTextOf(TRDig(b, @[@"compactPlaylistRenderer", @"title"])) ?: @"";
+                return [ta localizedCaseInsensitiveCompare:tb];
+            }];
+            NSDictionary *(^lk16)(NSString *, int, NSDictionary *, NSString *) = ^NSDictionary *(NSString *t, int icon, NSDictionary *ep, NSString *sub) {
+                NSMutableDictionary *c = [NSMutableDictionary dictionaryWithDictionary:@{ @"title": TRSimpleText(t), @"icon": @{ @"iconType": @(icon) }, @"navigationEndpoint": ep }];
+                if ([sub length]) c[@"subtitle"] = TRSimpleText(sub);
+                return @{ @"compactLinkRenderer": c };
+            };
+            NSMutableArray *secs16 = [NSMutableArray array];
+            BOOL v13 = majorVersion() == 13; // 13.x: Recent row, History / My videos / Watch later, then "Playlists (Recently added)"
+            BOOL gotRecent = NO;
+            if (!TRIsPad() || v13) for (id sec in (old16 ?: @[])) { // the watched videos row, titled "Recent" like the app
+                NSDictionary *sh = TRFindKey(sec, @"shelfRenderer", 0);
+                NSString *st = [sh isKindOfClass:[NSDictionary class]] ? TRTextOf(sh[@"title"]) : nil;
+                if (![st isEqualToString:@"History"] && ![st isEqualToString:@"Recent"]) continue;
+                NSMutableDictionary *sh2 = [[sh mutableCopy] autorelease]; sh2[@"title"] = TRSimpleText(@"Recent");
+                [secs16 addObject:@{ @"itemSectionRenderer": @{ @"contents": @[ @{ @"shelfRenderer": sh2 } ] } }];
+                gotRecent = YES;
+                break;
+            }
+            if (!gotRecent && (!TRIsPad() || v13)) {
+                // the web's Library page no longer carries the history row: fetch the watch history and build the row from it
+                if (![NSThread isMainThread]) {
+                    dispatch_semaphore_t hs = dispatch_semaphore_create(0);
+                    TRFetchHistoryItems(^{ dispatch_semaphore_signal(hs); });
+                    dispatch_semaphore_wait(hs, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+                    dispatch_release(hs);
+                }
+                NSMutableArray *hv = [NSMutableArray array];
+                for (NSDictionary *it in (gTRHistoryItems ?: @[])) if ([it[@"compactVideoRenderer"] isKindOfClass:[NSDictionary class]]) [hv addObject:it[@"compactVideoRenderer"]];
+                if ([hv count]) {
+                    if (v13) { // 13.x: a row of cards that scrolls sideways (horizontalCardList of grid videos) under a "Recent" header
+                        NSMutableArray *cards = [NSMutableArray array];
+                        // the card list sizes only its own card types (videoCardRenderer, playlistCardRenderer ...); grid videos get no height
+                        for (NSDictionary *v in hv) {
+                            NSMutableDictionary *g = TRHCard(v), *vc = [NSMutableDictionary dictionary];
+                            for (NSString *k in @[@"videoId", @"thumbnail", @"title", @"lengthText", @"navigationEndpoint", @"thumbnailOverlays", @"menu"]) if (g[k]) vc[k] = g[k];
+                            if (g[@"shortBylineText"]) vc[@"bylineText"] = g[@"shortBylineText"];
+                            NSString *views = TRTextOf(g[@"shortViewCountText"]) ?: TRTextOf(g[@"viewCountText"]), *age = TRTextOf(g[@"publishedTimeText"]);
+                            NSString *meta = [views length] && [age length] ? [NSString stringWithFormat:@"%@ · %@", views, age] : (views ?: age);
+                            if ([meta length]) vc[@"metadataText"] = TRSimpleText(meta);
+                            if (!vc[@"title"] && g[@"headline"]) vc[@"title"] = g[@"headline"];
+                            [cards addObject:@{ @"videoCardRenderer": vc }];
+                        }
+                        [secs16 addObject:@{ @"itemSectionRenderer": @{ @"header": @{ @"itemSectionHeaderRenderer": @{ @"title": TRSimpleText(@"Recent") } },
+                            @"contents": @[ @{ @"horizontalCardListRenderer": @{ @"cards": cards } } ] } }];
+                    } else {
+                        NSDictionary *row = TRHShelf(@"Recent", nil, nil, @{ @"browseEndpoint": @{ @"browseId": @"FEhistory" } }, hv);
+                        [secs16 addObject:@{ @"itemSectionRenderer": @{ @"contents": @[ row ] } }];
+                    }
+                    gotRecent = YES;
+                }
+            }
+            NSMutableArray *top16 = [NSMutableArray arrayWithObject:lk16(@"History", 2, @{ @"browseEndpoint": @{ @"browseId": @"FEhistory" } }, nil)];
+            if ([gTRMyChannel length]) [top16 addObject:lk16(v13 ? @"My videos" : @"Your videos", TRModernIcon(@"MY_VIDEOS", 658, 10), @{ @"browseEndpoint": @{ @"browseId": gTRMyChannel, @"params": @"EgZ2aWRlb3PyBgQKAjoA" } }, nil)];
+            if (v13) [top16 addObject:lk16(@"Watch later", 3, @{ @"browseEndpoint": @{ @"browseId": @"VLWL" } }, wlCount)];
+            [secs16 addObject:@{ @"itemSectionRenderer": @{ @"contents": top16 } }];
+            NSMutableArray *plist = [NSMutableArray array];
+            if (!v13) [plist addObject:lk16(@"Watch Later", 3, @{ @"browseEndpoint": @{ @"browseId": @"VLWL" } }, wlCount)];
+            [plist addObject:lk16(@"Liked videos", 16, @{ @"browseEndpoint": @{ @"browseId": @"VLLL" } }, llCount)];
+            [plist addObjectsFromArray:mine];
+            NSDictionary *plHdr;
+            if (v13) { // "Playlists (Recently added) v": the section header with the sort menu (itemSectionMenuHeaderRenderer + sortFilterSubMenu)
+                NSDictionary *(^opt)(NSString *, NSString *, BOOL) = ^NSDictionary *(NSString *t, NSString *pa, BOOL sel) {
+                    return @{ @"title": t, @"selected": @(sel), @"navigationEndpoint": @{ @"browseEndpoint": @{ @"browseId": @"FElibrary", @"params": pa } } };
+                };
+                plHdr = @{ @"itemSectionMenuHeaderRenderer": @{ @"title": TRSimpleText(@"Playlists"),
+                    @"subMenu": @{ @"sortFilterSubMenuRenderer": @{ @"title": gTRLibSortAZ ? @"A-Z" : @"Recently added", @"subMenuItems": @[
+                        opt(@"Recently added", @"trlib:new", !gTRLibSortAZ), opt(@"A-Z", @"trlib:az", gTRLibSortAZ) ] } } } };
+            } else plHdr = @{ @"itemSectionHeaderRenderer": @{ @"title": TRSimpleText(@"Playlists"), @"subtitle": TRSimpleText(@"Recently added") } };
+            [secs16 addObject:@{ @"itemSectionRenderer": @{ @"header": plHdr, @"contents": plist } }];
+            [tab removeObjectForKey:@"header"];
+            tab[@"content"] = @{ @"sectionListRenderer": @{ @"contents": secs16 } };
+            NSLog(@"[TubeReplacer] %d.x library: %lu playlist(s), watch later %@, liked %@, recent row %d (history %lu)%@", (int)majorVersion(), (unsigned long)[mine count], wlCount ?: @"-", llCount ?: @"-", gotRecent, (unsigned long)[gTRHistoryItems count], gTRLibSortAZ ? @", sorted A-Z" : @"");
+            return mn;
         }
         NSMutableDictionary *hdr = [NSMutableDictionary dictionaryWithObject:TRSimpleText([gTRProfileName length] ? gTRProfileName : @"Library") forKey:@"accountName"];
         if ([gTRProfilePhoto length]) hdr[@"accountPhoto"] = @{ @"thumbnails": @[ @{ @"url": gTRProfilePhoto, @"width": @96, @"height": @96 } ] };
@@ -4890,6 +5324,13 @@ static id TRConvertNav(id n) {
 
 static id TRParseJSONInto(NSDictionary *json, Class respClass, id parser, NSString *tag, NSError **error) {
     if (TRNeedsMobileV2Nav()) json = TRConvertNav(json);
+    // 15.x and older: no entity updates in any response the bridge builds (player included); the app's entity store
+    // throws on the web's ones and the response (a video's player data, a page) is lost
+    if (majorVersion() <= 15 && json) @try {
+        NSUInteger n = 0;
+        id stripped = TRStripEntityUpdates(json, &n, 0);
+        if (n) { json = stripped; NSLog(@"[TubeReplacer] bridge %@: removed %lu entity update block(s) (15.x cannot store them)", tag, (unsigned long)n); }
+    } @catch (NSException *e) {}
     BOOL raw = (parser == nil); // no parser given: the caller parses the bytes itself (10.x InnerTube services)
     TRStats *st = [[[TRStats alloc] init] autorelease];
     NSMutableData *bytes = [NSMutableData data];
@@ -4922,7 +5363,8 @@ static NSMutableSet *gTRFeedTokens = nil;   // continuation tokens that belong t
 static NSString *TRTrendingBrowseId(void) {
     NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/dev.preloading.tubereplacer.preferences.plist"];
     NSString *b = [prefs[@"TrendingBrowseId"] isKindOfClass:[NSString class]] ? prefs[@"TrendingBrowseId"] : nil;
-    return [b length] ? b : @"VLPLbgMm37FwiYk";
+    if ([b isEqualToString:@"VLPLbgMm37FwiYk"]) b = nil; // the settings page's old default: that playlist comes back empty now
+    return [b length] ? b : @"VLPL-p0-Yh03xpi2AsCiyuafMeQrMF6czMoL"; // same default as 1.x / 2.x (frontfeed.x)
 }
 static NSDictionary *TRVideoRendererFromPlaylistItem(NSDictionary *pv) {
     if (![pv isKindOfClass:[NSDictionary class]] || ![pv[@"videoId"] length]) return nil;
@@ -6098,8 +6540,11 @@ static void TRBridgeRun(id service, NSURLRequest *httpReq, id parser, NSString *
         @catch (NSException *e) { NSLog(@"[TubeReplacer] bridge %@: request decode failed: %@", endpoint, e); }
     }
     if ([endpoint hasPrefix:@"live_chat/"]) { TRBridgeLiveChat(endpoint, body, respClass, parser, completion); return; }
+    // FEtrending is gone (HTTP 400). Its first page is always the curated trending playlist (as on 1.x / 2.x and the
+    // Trending tab of 11.x+); the home feed is only fetched to carry the request (signed out it is a lone "coming soon" card)
+    BOOL trTrendingTab = [endpoint isEqualToString:@"browse"] && [body[@"browseId"] isEqualToString:@"FEtrending"] && ![body[@"continuation"] length];
     if ([endpoint isEqualToString:@"browse"] && [body[@"browseId"] isEqualToString:@"FEtrending"])
-        body[@"browseId"] = @"FEwhat_to_watch"; // FEtrending is gone (HTTP 400); closest live equivalent
+        body[@"browseId"] = @"FEwhat_to_watch";
     if ([endpoint isEqualToString:@"browse"] && [body[@"browseId"] isEqualToString:kTRShortsBrowseId] && ![body[@"continuation"] length]) {
         // the Shorts tab (15.30+): short videos from a search, shown as an ordinary video list
         TRPostInnerTube(@"search", @{ @"query": @"#shorts", @"params": @"EgIYAQ==" }, ^(NSDictionary *sj, NSInteger sc, NSError *se) {
@@ -6656,6 +7101,18 @@ static void TRBridgeRun(id service, NSURLRequest *httpReq, id parser, NSString *
                 json = mj;
                 NSLog(@"[TubeReplacer] bridge player: HD for %@ via HLS", videoID);
             }
+            if (majorVersion() <= 10 && [TRDig(json, @[@"streamingData", @"formats"]) count] && [TRDig(json, @[@"streamingData", @"adaptiveFormats"]) count]
+                && !([adaptive count] && ![adaptive[0][@"muxed"] boolValue])) {
+                // 10.x on 64-bit devices picks the separate video/audio (adaptive) streams when there are any, and its
+                // adaptive player never starts with today's stream URLs (the video sits on the play button). The muxed
+                // streams (360p plus the HD ones above) play, so 10.x gets only those.
+                NSMutableDictionary *mj = [[json mutableCopy] autorelease];
+                NSMutableDictionary *sd = [[json[@"streamingData"] mutableCopy] autorelease];
+                [sd removeObjectForKey:@"adaptiveFormats"]; [sd removeObjectForKey:@"dashManifestUrl"];
+                mj[@"streamingData"] = sd;
+                json = mj;
+                NSLog(@"[TubeReplacer] bridge player: 10.x gets the muxed streams only for %@", videoID);
+            }
             {
                 NSDictionary *sdl = [json[@"streamingData"] isKindOfClass:[NSDictionary class]] ? json[@"streamingData"] : @{};
                 NSLog(@"[TubeReplacer] bridge player: streamingData for %@: formats=%lu adaptive=%lu hls=%@ dash=%@ live=%d", videoID,
@@ -6669,7 +7126,9 @@ static void TRBridgeRun(id service, NSURLRequest *httpReq, id parser, NSString *
                 NSDictionary *outJSON = pj;
                 // the apps that read the track list from the player response (10.x: ...TrackListRenderer, 11.x+: ...TracklistRenderer)
                 Class ctl = NSClassFromString(@"YTIPlayerCaptionsTracklistRenderer") ?: NSClassFromString(@"YTIPlayerCaptionsTrackListRenderer");
-                BOOL native = (ctl != nil && majorVersion() >= 14) || (ctl != nil &&
+                // 13.x already reads the track list from the player response (its "tracklist" caption classes), like 14.x+
+                BOOL native = (ctl != nil && majorVersion() >= 14) ||
+                              (ctl != nil && majorVersion() == 13 && (NSClassFromString(@"YTTracklistCaptionDownloadWorker") || NSClassFromString(@"YTOfflineTracklistCaptionController"))) || (ctl != nil &&
                               NSClassFromString(@"YTICaptionService") == nil && NSClassFromString(@"YTCaptionService") != nil &&
                               ([NSClassFromString(@"YTCaptionTrack") instancesRespondToSelector:NSSelectorFromString(@"initWithLanguageCode:trackName:VSSID:URL:trackType:")] ||
                                [NSClassFromString(@"YTCaptionTrack") instancesRespondToSelector:NSSelectorFromString(@"initWithID:languageCode:languageName:trackName:VSSID:URL:trackDisplayName:trackType:")]));
@@ -6938,6 +7397,12 @@ static void TRBridgeRun(id service, NSURLRequest *httpReq, id parser, NSString *
         [full setObject:chipTok forKey:@"continuation"];
     } else
     [full addEntriesFromDictionary:body];
+    if ([endpoint isEqualToString:@"browse"] && [body[@"browseId"] hasPrefix:@"UC"] && ![body[@"continuation"] length]) TRNoteChannelVisit(body[@"browseId"]);
+    if ([endpoint isEqualToString:@"browse"] && [body[@"browseId"] isEqualToString:@"FElibrary"]) { // 13.x library sort menu
+        NSString *lp = [body[@"params"] description];
+        if ([lp isEqualToString:@"trlib:az"]) gTRLibSortAZ = YES; else if ([lp isEqualToString:@"trlib:new"] || ![lp length]) gTRLibSortAZ = (![lp length] && gTRLibSortAZ);
+        if ([lp hasPrefix:@"trlib:"]) [full removeObjectForKey:@"params"];
+    }
     NSData *postBody = [NSJSONSerialization dataWithJSONObject:full options:0 error:nil];
 
     NSString *urlString = [NSString stringWithFormat:@"https://www.youtube.com/youtubei/v1/%@?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false", endpoint];
@@ -6948,6 +7413,7 @@ static void TRBridgeRun(id service, NSURLRequest *httpReq, id parser, NSString *
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     if ([client.useragent length]) [req setValue:client.useragent forHTTPHeaderField:@"User-Agent"];
     BOOL signedInReq = TRAuthorizeRequest(req);
+    if ([endpoint isEqualToString:@"next"] && [body[@"autonavState"] respondsToSelector:@selector(intValue)]) gTRReqAutonav = [body[@"autonavState"] intValue];
 
     NSLog(@"[TubeReplacer] bridge %@: (%@) -> %@", endpoint, signedInReq ? @"signed in" : @"anonymous",
           [[[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:body options:0 error:nil] encoding:NSUTF8StringEncoding] autorelease]);
@@ -7064,6 +7530,60 @@ static void TRBridgeRun(id service, NSURLRequest *httpReq, id parser, NSString *
             norm = [nm autorelease];
         }
         if (TRIsMusicApp()) norm = TRMusicPostProcess(norm, endpoint, body);
+        // 15.x: the web's entity updates (frameworkUpdates.entityBatchUpdate) are written into the app's entity store, which
+        // throws on ones it cannot build (-[__NSArrayM insertObject:atIndex:]: object cannot be nil inside
+        // YTEntityBatchUpdateProcess) and the whole page is lost (home, library, watch next ...). Their payloads are protobuf
+        // extensions, so they cannot be checked one by one: 15.x and older get none of them (only like/subscribe/autoplay
+        // state lives there; the page itself carries what it shows).
+        if (majorVersion() <= 15 && norm) @try {
+            NSUInteger n = 0;
+            id stripped = TRStripEntityUpdates(norm, &n, 0);
+            if (n) { norm = stripped; NSLog(@"[TubeReplacer] bridge %@: removed %lu entity update block(s) (15.x cannot store them)", endpoint, (unsigned long)n); }
+        } @catch (NSException *e) {}
+        if ([endpoint isEqualToString:@"search"] && ![body[@"continuation"] length] && [norm isKindOfClass:[NSDictionary class]] && majorVersion() >= 14 && majorVersion() <= 17
+            && [TRDig(norm, @[@"contents", @"sectionListRenderer"]) isKindOfClass:[NSDictionary class]] && NSClassFromString(@"YTISearchSubMenuRenderer")) @try {
+            // the search filters (Upload date / Type / Duration / Features / Sort by): the web keeps them in its filter dialog;
+            // these apps read them as the result list's searchSubMenuRenderer (their filter button opens it)
+            NSMutableArray *webGroups = [NSMutableArray array];
+            TRCollectKey(json, @"searchFilterGroupRenderer", webGroups, 0);
+            NSString *q = [body[@"query"] isKindOfClass:[NSString class]] ? body[@"query"] : @"";
+            NSMutableArray *groups = [NSMutableArray array];
+            for (NSDictionary *g in webGroups) {
+                if (![g isKindOfClass:[NSDictionary class]]) continue;
+                NSMutableArray *fs = [NSMutableArray array];
+                for (NSDictionary *fw in ([g[@"filters"] isKindOfClass:[NSArray class]] ? g[@"filters"] : @[])) {
+                    NSDictionary *f = [fw isKindOfClass:[NSDictionary class]] ? fw[@"searchFilterRenderer"] : nil;
+                    NSString *lab = TRTextOf(f[@"label"]);
+                    if (![lab length]) continue;
+                    NSMutableDictionary *nf = [NSMutableDictionary dictionaryWithObject:TRSimpleText(lab) forKey:@"label"];
+                    if ([TRTextOf(f[@"tooltip"]) length] || [f[@"tooltip"] isKindOfClass:[NSString class]]) nf[@"tooltip"] = [f[@"tooltip"] isKindOfClass:[NSString class]] ? f[@"tooltip"] : TRTextOf(f[@"tooltip"]);
+                    NSDictionary *se = TRDig(f, @[@"navigationEndpoint", @"searchEndpoint"]);
+                    if ([se isKindOfClass:[NSDictionary class]]) {
+                        NSMutableDictionary *ns = [NSMutableDictionary dictionaryWithObject:[se[@"query"] length] ? se[@"query"] : q forKey:@"query"];
+                        NSString *pr = [se[@"params"] isKindOfClass:[NSString class]] ? ([se[@"params"] stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding] ?: se[@"params"]) : nil;
+                        if ([pr length]) ns[@"params"] = pr;
+                        nf[@"navigationEndpoint"] = @{ @"searchEndpoint": ns };
+                    }
+                    BOOL selected = [[f[@"status"] description] rangeOfString:@"SELECTED"].location != NSNotFound;
+                    if (selected) nf[@"status"] = @"FILTER_STATUS_SELECTED";
+                    [fs addObject:@{ @"searchFilterRenderer": nf }];
+                }
+                if ([fs count]) [groups addObject:@{ @"searchFilterGroupRenderer": @{ @"title": TRSimpleText(TRTextOf(g[@"title"]) ?: @""), @"filters": fs } }];
+            }
+            if ([groups count]) {
+                NSDictionary *fi = @{ @"iconType": @(TRIconNamed(@[@"TUNE", @"FILTER", @"FILTER_LIST"], 0, @"filter")) };
+                NSDictionary *sub = @{ @"searchSubMenuRenderer": @{ @"title": TRSimpleText(@"Search filters"), @"groups": groups,
+                    @"button": @{ @"toggleButtonRenderer": @{ @"isToggled": @NO, @"isDisabled": @NO, @"defaultIcon": fi, @"toggledIcon": fi,
+                        @"defaultText": TRSimpleText(@"Filters"), @"toggledText": TRSimpleText(@"Filters"),
+                        @"accessibility": @{ @"label": @"Search filters" }, @"accessibilityData": @{ @"accessibilityData": @{ @"label": @"Search filters" } } } } } };
+                NSMutableDictionary *nm = [[norm mutableCopy] autorelease];
+                NSMutableDictionary *nc = [[nm[@"contents"] mutableCopy] autorelease];
+                NSMutableDictionary *sl = [[nc[@"sectionListRenderer"] mutableCopy] autorelease];
+                sl[@"subMenu"] = sub; nc[@"sectionListRenderer"] = sl; nm[@"contents"] = nc;
+                norm = nm;
+            }
+            NSLog(@"[TubeReplacer] bridge search: %lu filter group(s) for the filter button", (unsigned long)[groups count]);
+        } @catch (NSException *e) { NSLog(@"[TubeReplacer] bridge search: filters failed %@", e); }
         if ([endpoint isEqualToString:@"search"] && ![body[@"continuation"] length] && [norm isKindOfClass:[NSDictionary class]]
             && respClass && class_getInstanceMethod(respClass, NSSelectorFromString(@"tabs"))) @try {
             // 2.x search: the results screen reads response.tabs (contents.tabbedSearchResultsRenderer's list of tabs) and shows an error without it
@@ -7122,9 +7642,9 @@ static void TRBridgeRun(id service, NSURLRequest *httpReq, id parser, NSString *
             norm = mn;
             NSLog(@"[TubeReplacer] next: player add-to menu set for %@", mv);
         } @catch (NSException *ex) {}
-        if ([endpoint isEqualToString:@"browse"] && TRIsHomeFeedId(body[@"browseId"]) && !body[@"continuation"] && !TRHasVideos(norm, 0)) {
+        if ([endpoint isEqualToString:@"browse"] && TRIsHomeFeedId(body[@"browseId"]) && !body[@"continuation"] && (trTrendingTab || !TRHasVideos(norm, 0))) {
             // Signed-out YouTube no longer serves a home feed: show the curated trending playlist instead (search as a last resort).
-            NSLog(@"[TubeReplacer] bridge browse: home feed is empty when signed out, using the trending playlist");
+            NSLog(@"[TubeReplacer] bridge browse: %@, using the trending playlist", trTrendingTab ? @"Trending tab" : @"home feed is empty when signed out");
             void (^searchFallback)(void) = ^{
                 TRPostInnerTube(@"search", @{ @"query": @"trending" }, ^(NSDictionary *sj, NSInteger sc, NSError *se) {
                     NSDictionary *sn = sj ? TRNormalizeResponse(sj) : nil;
@@ -7367,7 +7887,7 @@ static void TRBridgeRun(id service, NSURLRequest *httpReq, id parser, NSString *
                             TRFillTeasers(pg, ^(NSDictionary *pg2) {
                                 NSDictionary *n3 = norm;
                                 @try {
-                                    if (0 && TRPrePillEra() && TRUsesSlimSection() && NSClassFromString(@"YTCommentsHeaderCellController")) { // teaser + panel: off on request (comments under the related videos, like 11.x - 13.x)
+                                    if (majorVersion() >= 15 && majorVersion() <= 19 && NSClassFromString(@"YTCommentsHeaderCellController") && NSClassFromString(@"YTEngagementPanelMultipleStacksContainerViewController")) { // 15.x - 19.x: the "Comments N" teaser that opens the comments panel
                                         id ce = TRFindKey(json, @"commentsEntryPointHeaderRenderer", 0);
                                         NSString *cnt = [ce isKindOfClass:[NSDictionary class]] ? TRTextOf(ce[@"commentCount"]) : nil;
                                         if (![cnt length]) // the web's comments panel header carries the count ("13")
@@ -7405,6 +7925,8 @@ static void TRBridgeRun(id service, NSURLRequest *httpReq, id parser, NSString *
                     NSMutableArray *entries = [NSMutableArray array];
                     TRCollectKey(gj, @"guideEntryRenderer", entries, 0);
                     NSMutableArray *avs = [NSMutableArray array]; NSMutableSet *seen = [NSMutableSet set];
+                    int unread = 0, guideMarks = 0;
+                    NSDictionary *feedStatus = TRStripStatuses(norm);
                     for (NSDictionary *en in entries) {
                         if (![en isKindOfClass:[NSDictionary class]]) continue;
                         NSString *cid = TRDig(en, @[@"navigationEndpoint", @"browseEndpoint", @"browseId"]);
@@ -7412,14 +7934,25 @@ static void TRBridgeRun(id service, NSURLRequest *httpReq, id parser, NSString *
                         if (![cid hasPrefix:@"UC"] || ![th isKindOfClass:[NSArray class]] || ![th count] || [seen containsObject:cid]) continue;
                         [seen addObject:cid];
                         NSString *nm = TRTextOf(en[@"formattedTitle"]) ?: TRTextOf(en[@"title"]) ?: @"";
+                        // the blue dot (new videos) / red ring (live): the guide marks channels with new content in presentationStyle
+                        NSString *ps = [en[@"presentationStyle"] description];
+                        BOOL live = [TRDig(en, @[@"badges", @"liveBroadcasting"]) boolValue];
+                        NSString *status = live ? @"CHANNEL_STATUS_LIVE" : ([ps rangeOfString:@"NEW_CONTENT"].location != NSNotFound ? @"CHANNEL_STATUS_UNREAD" : nil);
+                        if (status) guideMarks++;
+                        if (!status || [feedStatus[cid] isEqualToString:@"CHANNEL_STATUS_LIVE"]) status = feedStatus[cid];
+                        if (status) unread++;
+                        // live: the app's own CHANNEL_STATUS_LIVE marker (a red dot)
+                        if ([status isEqualToString:@"CHANNEL_STATUS_LIVE"]) { @synchronized (TRLiveStripCids()) { [TRLiveStripCids() addObject:cid]; } }
+                        else @synchronized (TRLiveStripCids()) { [TRLiveStripCids() removeObject:cid]; }
                         [avs addObject:@{ @"channelListSubMenuAvatarRenderer": @{
+                            @"status": status ?: @"CHANNEL_STATUS_UNKNOWN",
                             @"thumbnail": @{ @"thumbnails": th },
                             @"navigationEndpoint": @{ @"browseEndpoint": @{ @"browseId": cid } },
                             @"title": TRSimpleText(nm),   // 17.x+ draw the name under each picture
                             @"accessibility": @{ @"accessibilityData": @{ @"label": nm } } } }];
                         if ([avs count] >= 25) break;
                     }
-                    NSLog(@"[TubeReplacer] bridge browse: subscriptions strip http=%ld channels=%lu", (long)gc, (unsigned long)[avs count]);
+                    NSLog(@"[TubeReplacer] bridge browse: subscriptions strip http=%ld channels=%lu (marked: %d; guide marks %d, from the feed %lu)", (long)gc, (unsigned long)[avs count], unread, guideMarks, (unsigned long)[feedStatus count]);
                     // 17.x+: the feed itself is the big video cards of the home page
                     NSDictionary *base = norm;
                     if (majorVersion() >= 17 && TRWantsBigCards()) { gTRGridTitle = @"New videos"; base = TRBigCards(norm); gTRGridTitle = nil; }
@@ -8502,6 +9035,46 @@ static id TRDistillerSegments(NSString *text) {
     return s0 ? @[ [s0 autorelease] ] : @[];
 }
 // one web comment renderer (as built by TRCommentRendererFrom) -> a distiller comment / top comment
+// Calls an initializer with arguments laid out by its *real* type encoding. The distiller comment initializers differ
+// between the 32-bit and 64-bit builds of the same app version (counts as unsigned vs NSUInteger ...); with a hard-coded
+// objc_msgSend cast the 64-bit stack arguments land at the wrong offsets and the app crashes on a bogus object pointer.
+// args: NSNull for nil objects, NSNumber for scalars.
+static id TRSendInit(id obj, SEL sel, NSArray *args) {
+    NSMethodSignature *sig = obj ? [obj methodSignatureForSelector:sel] : nil;
+    if (!sig || [sig numberOfArguments] != [args count] + 2) { [obj release]; return nil; }
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    [inv setTarget:obj]; [inv setSelector:sel];
+    for (NSUInteger i = 0; i < [args count]; i++) {
+        const char *t = [sig getArgumentTypeAtIndex:i + 2];
+        while (*t && strchr("rnNoORV", *t)) t++;
+        id a = args[i]; if (a == [NSNull null]) a = nil;
+        NSNumber *n = [a isKindOfClass:[NSNumber class]] ? a : nil;
+        switch (*t) {
+            case '@': case '#': { id v = a; [inv setArgument:&v atIndex:i + 2]; break; }
+            case 'c': { char v = [n charValue]; [inv setArgument:&v atIndex:i + 2]; break; }
+            case 'C': { unsigned char v = [n unsignedCharValue]; [inv setArgument:&v atIndex:i + 2]; break; }
+            case 'B': { bool v = [n boolValue]; [inv setArgument:&v atIndex:i + 2]; break; }
+            case 's': { short v = [n shortValue]; [inv setArgument:&v atIndex:i + 2]; break; }
+            case 'S': { unsigned short v = [n unsignedShortValue]; [inv setArgument:&v atIndex:i + 2]; break; }
+            case 'i': { int v = [n intValue]; [inv setArgument:&v atIndex:i + 2]; break; }
+            case 'I': { unsigned int v = [n unsignedIntValue]; [inv setArgument:&v atIndex:i + 2]; break; }
+            case 'l': { long v = [n longValue]; [inv setArgument:&v atIndex:i + 2]; break; }
+            case 'L': { unsigned long v = [n unsignedLongValue]; [inv setArgument:&v atIndex:i + 2]; break; }
+            case 'q': { long long v = [n longLongValue]; [inv setArgument:&v atIndex:i + 2]; break; }
+            case 'Q': { unsigned long long v = [n unsignedLongLongValue]; [inv setArgument:&v atIndex:i + 2]; break; }
+            case 'f': { float v = [n floatValue]; [inv setArgument:&v atIndex:i + 2]; break; }
+            case 'd': { double v = [n doubleValue]; [inv setArgument:&v atIndex:i + 2]; break; }
+            default:
+                NSLog(@"[TubeReplacer] init %@: argument %lu has type %s, not supported", NSStringFromSelector(sel), (unsigned long)i, t);
+                [obj release]; return nil;
+        }
+    }
+    [inv invoke];
+    id r = nil; [inv getReturnValue:&r];
+    return r;
+}
+#define TRNil(x) ((id)(x) ?: (id)[NSNull null])
+
 static id TRDistillerComment(NSDictionary *cr, BOOL top, NSArray *replies, unsigned nrep) {
     NSString *cid = cr[@"commentId"] ?: @"";
     NSString *name = TRTextOf(cr[@"authorText"]) ?: @"";
@@ -8514,42 +9087,39 @@ static id TRDistillerComment(NSDictionary *cr, BOOL top, NSArray *replies, unsig
     NSDate *date = TRDateFromAgo(when);
     unsigned likes = (unsigned)[cr[@"likeCount"] intValue];
     Class topCls = NSClassFromString(@"YTDistillerTopComment"), cls = NSClassFromString(@"YTDistillerComment");
+    id segs = TRDistillerSegments(text);
     id o = nil;
+    // accessType > 3: no Google+ audience icon (0 draws a green circle)
     if (top) {
         SEL full = @selector(initWithCommentID:authorName:authorURL:accessText:accessType:commentSegments:publishTime:avatarURL:canEdit:canLike:liked:likeCount:canReply:replies:numReplies:resharedComment:);
         SEL full2 = @selector(initWithCommentID:authorName:authorURL:authorID:accessText:accessType:commentSegments:publishTime:avatarURL:canEdit:canLike:liked:likeCount:canReply:replies:numReplies:resharedComment:); // 10.2x
         SEL old = @selector(initWithCommentID:authorName:commentText:publishTime:avatarURL:canLike:replies:numReplies:);
-        if ([topCls instancesRespondToSelector:full2]) {
-            o = ((id (*)(id, SEL, id, id, id, id, id, int, id, id, id, BOOL, BOOL, BOOL, unsigned, BOOL, id, unsigned, id))objc_msgSend)(
-                [topCls alloc], full2, cid, name, authURL, chan ?: @"", @"", 100, TRDistillerSegments(text), date, avURL, NO, NO, NO, likes, NO, replies ?: @[], nrep, nil); // accessType > 3: no Google+ audience icon (0 draws a green circle)
-        } else if ([topCls instancesRespondToSelector:full]) {
-            o = ((id (*)(id, SEL, id, id, id, id, int, id, id, id, BOOL, BOOL, BOOL, unsigned, BOOL, id, unsigned, id))objc_msgSend)(
-                [topCls alloc], full, cid, name, authURL, @"", 100, TRDistillerSegments(text), date, avURL, NO, NO, NO, likes, NO, replies ?: @[], nrep, nil);
-        } else if ([topCls instancesRespondToSelector:old]) {
-            o = ((id (*)(id, SEL, id, id, id, id, id, BOOL, id, unsigned))objc_msgSend)(
-                [topCls alloc], old, cid, name, text, date, avURL, NO, replies ?: @[], nrep);
-        }
+        if ([topCls instancesRespondToSelector:full2])
+            o = TRSendInit([topCls alloc], full2, @[ cid, name, TRNil(authURL), chan ?: @"", @"", @100, TRNil(segs), TRNil(date), TRNil(avURL),
+                                                      @NO, @NO, @NO, @(likes), @NO, replies ?: @[], @(nrep), [NSNull null] ]);
+        else if ([topCls instancesRespondToSelector:full])
+            o = TRSendInit([topCls alloc], full, @[ cid, name, TRNil(authURL), @"", @100, TRNil(segs), TRNil(date), TRNil(avURL),
+                                                     @NO, @NO, @NO, @(likes), @NO, replies ?: @[], @(nrep), [NSNull null] ]);
+        else if ([topCls instancesRespondToSelector:old])
+            o = TRSendInit([topCls alloc], old, @[ cid, name, text, TRNil(date), TRNil(avURL), @NO, replies ?: @[], @(nrep) ]);
     } else {
         SEL full = @selector(initWithCommentID:commentType:authorName:authorURL:accessText:commentSegments:publishTime:avatarURL:canEdit:liked:likeCount:canReply:);
         SEL full2 = @selector(initWithCommentID:commentType:authorName:authorURL:authorID:accessText:commentSegments:publishTime:avatarURL:canEdit:liked:likeCount:canReply:); // 10.2x
         SEL old = @selector(initWithCommentID:authorName:commentText:publishTime:avatarURL:canLike:);
-        if ([cls instancesRespondToSelector:full2]) {
-            o = ((id (*)(id, SEL, id, int, id, id, id, id, id, id, id, BOOL, BOOL, unsigned, BOOL))objc_msgSend)(
-                [cls alloc], full2, cid, 1, name, authURL, chan ?: @"", @"", TRDistillerSegments(text), date, avURL, NO, NO, likes, NO);
-        } else if ([cls instancesRespondToSelector:full]) {
-            o = ((id (*)(id, SEL, id, int, id, id, id, id, id, id, BOOL, BOOL, unsigned, BOOL))objc_msgSend)(
-                [cls alloc], full, cid, 1, name, authURL, @"", TRDistillerSegments(text), date, avURL, NO, NO, likes, NO);
-        } else if ([cls instancesRespondToSelector:old]) {
-            o = ((id (*)(id, SEL, id, id, id, id, id, BOOL))objc_msgSend)([cls alloc], old, cid, name, text, date, avURL, NO);
-        }
+        if ([cls instancesRespondToSelector:full2])
+            o = TRSendInit([cls alloc], full2, @[ cid, @1, name, TRNil(authURL), chan ?: @"", @"", TRNil(segs), TRNil(date), TRNil(avURL), @NO, @NO, @(likes), @NO ]);
+        else if ([cls instancesRespondToSelector:full])
+            o = TRSendInit([cls alloc], full, @[ cid, @1, name, TRNil(authURL), @"", TRNil(segs), TRNil(date), TRNil(avURL), @NO, @NO, @(likes), @NO ]);
+        else if ([cls instancesRespondToSelector:old])
+            o = TRSendInit([cls alloc], old, @[ cid, name, text, TRNil(date), TRNil(avURL), @NO ]);
     }
     return [o autorelease];
 }
 static id TRDistillerPage(NSArray *entries, NSString *next) {
     Class pc = NSClassFromString(@"YTDistillerPage");
     id pg = [pc alloc];
-    pg = ((id (*)(id, SEL, id, unsigned, unsigned, id, id, BOOL))objc_msgSend)(pg, @selector(initWithEntries:totalResults:entriesPerPage:nextToken:previousToken:canInsert:),
-            entries, (unsigned)[entries count], (unsigned)[entries count], next, nil, NO);
+    pg = TRSendInit(pg, @selector(initWithEntries:totalResults:entriesPerPage:nextToken:previousToken:canInsert:),
+            @[ entries ?: @[], @([entries count]), @([entries count]), TRNil(next), [NSNull null], @NO ]);
     return [pg autorelease];
 }
 
@@ -8896,7 +9466,7 @@ static void TRV10PostComment(NSString *vid, NSString *text, void (^done)(NSError
     dispatch_async(dispatch_get_main_queue(), ^{
         Class pc = NSClassFromString(@"YTDistillerPage");
         id pg = [pc alloc];
-        pg = ((id (*)(id, SEL, id, unsigned, unsigned, id, id, BOOL))objc_msgSend)(pg, @selector(initWithEntries:totalResults:entriesPerPage:nextToken:previousToken:canInsert:), @[], 0, 0, nil, nil, can);
+        pg = TRSendInit(pg, @selector(initWithEntries:totalResults:entriesPerPage:nextToken:previousToken:canInsert:), @[ @[], @0, @0, [NSNull null], [NSNull null], @(can) ]);
         if (rb) rb(pg);
         [pg release]; [rb release];
     });
@@ -9231,6 +9801,40 @@ static void TRFillEndCardImages(UIView *root, int depth) {
     if (gTRAutoplayOn == 0 && !gTRWatchInPlaylist) return NO;
     return %orig;
 }
+%end
+%end
+// 12.x / 13.x: the Autoplay switch is YTSettings' autonavSettingsState; the countdown and the jump to the next video are
+// YTAutonavEndscreenController / YTAutonavController. With the switch off (outside a playlist) neither runs.
+@interface NSObject (TRAutonav13)
+- (BOOL)isEndscreenReady;
+- (BOOL)isBackground;
+- (BOOL)countdownActive;
+@end
+static BOOL TRAutonavOff13(void) {
+    if (gTRWatchInPlaylist) return NO;
+    if (gTRAutonavSetting >= 1) return gTRAutonavSetting == 3; // autonav state: 1 on (default), 2 on (switched on), 3 off
+    return gTRReqAutonav == 3 || gTRAutoplayOn == 0;
+}
+%group Autoplay13
+%hook YTSettings
+- (int)autonavSettingsState { int r = %orig; if (r != gTRAutonavSetting) NSLog(@"[TubeReplacer] autoplay setting (autonavSettingsState) = %d", r); gTRAutonavSetting = r; return r; }
+- (void)setAutonavSettingsState:(int)st { %orig; gTRAutonavSetting = st; NSLog(@"[TubeReplacer] autoplay switch -> autonavSettingsState %d", st); }
+%end
+%hook YTAutonavEndscreenController
+- (BOOL)isAutonavEnabled { return TRAutonavOff13() ? NO : %orig; }
+- (BOOL)shouldShowEndscreen { if (TRAutonavOff13()) return NO; BOOL r = %orig; NSLog(@"[TubeReplacer] endscreen: shouldShowEndscreen=%d", r); return r; }
+- (BOOL)shouldStartCountdown { if (TRAutonavOff13()) return NO; BOOL r = %orig; NSLog(@"[TubeReplacer] endscreen: shouldStartCountdown=%d", r); return r; }
+- (void)videoDidFinish { NSLog(@"[TubeReplacer] endscreen: video finished"); %orig; }
+- (void)showEndscreen { NSLog(@"[TubeReplacer] endscreen: shown"); %orig; }
+
+- (void)playAutonav { if (TRAutonavOff13()) { NSLog(@"[TubeReplacer] autoplay off: no next video (endscreen)"); return; } %orig; }
+- (void)playAutonavEndscreenCountdown { if (TRAutonavOff13()) return; %orig; }
+%end
+%hook YTAutonavController
+- (void)playAutonav { if (TRAutonavOff13()) { NSLog(@"[TubeReplacer] autoplay off: no next video"); return; } NSLog(@"[TubeReplacer] autonav: playAutonav"); %orig; }
+- (void)setAutoplayRenderer:(id)a playerOverlayAutoplayRenderer:(id)b { %orig; NSLog(@"[TubeReplacer] autonav: renderers autoplay=%d overlay=%d", a != nil, b != nil); }
+- (void)playAutonavEndscreenCountdown { if (TRAutonavOff13()) return; %orig; }
+- (void)startCountdown { if (TRAutonavOff13()) return; %orig; }
 %end
 %end
 // the app's autoplay switch, so the watch page only hands it an autoplay video when autoplay is on
@@ -9652,8 +10256,26 @@ static void TROpenCommentsPanel(UIView *from, id responder) {
         NSMutableData *b = [NSMutableData data];
         Class cc = NSClassFromString(@"YTICommand");
         NSString *pid = gTRCommentsPanelID ?: @"engagement-panel-comments-section";
+        NSDictionary *panelJ = nil;
+        @synchronized ([NSProcessInfo processInfo]) { panelJ = [[gTRCommentsPanelJSON retain] autorelease]; }
+        if (majorVersion() >= 15 && majorVersion() <= 19 && panelJ) {
+            // 16.x: -[YTEngagementPanelMultipleStacksContainerViewController handleShowEngagementPanelCommand:exitFullscreen:] builds a panel
+            // it has not opened yet only from the command's own engagementPanel (it returns NO without one)
+            TREncodeMessage(@{ @"showEngagementPanelEndpoint": @{ @"panelIdentifier": pid, @"engagementPanel": @{ @"engagementPanelSectionListRenderer": panelJ } } }, cc, b, st, 0);
+            NSLog(@"[TubeReplacer] comments teaser: the show command carries the panel (%lu bytes)", (unsigned long)[b length]);
+        } else
         TREncodeMessage(@{ @"showEngagementPanelEndpoint": @{ @"panelIdentifier": pid } }, cc, b, st, 0);
-        id cmd = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(cc, @selector(parseFromData:error:), b, NULL);
+        // with the app's global extension registry: parsed without one, the showEngagementPanelEndpoint extension stays an unknown
+        // field and 16.45 sees a command with no panel id and no panel (handleShowEngagementPanelCommand: answers NO)
+        Class greg = NSClassFromString(@"GoogleGlobalExtensionRegistry");
+        id reg = [greg respondsToSelector:@selector(extensionRegistry)] ? [greg performSelector:@selector(extensionRegistry)] : nil;
+        id (^parseCmd)(NSData *) = ^id(NSData *d) {
+            if (reg && [cc respondsToSelector:@selector(parseFromData:extensionRegistry:error:)])
+                return ((id (*)(id, SEL, id, id, NSError **))objc_msgSend)(cc, @selector(parseFromData:extensionRegistry:error:), d, reg, NULL);
+            return ((id (*)(id, SEL, id, NSError **))objc_msgSend)(cc, @selector(parseFromData:error:), d, NULL);
+        };
+        id cmd = parseCmd(b);
+        NSLog(@"[TubeReplacer] comments teaser: command parsed %@ the global registry", reg ? @"with" : @"without");
         if (!cmd) return;
         // straight to the watch page's panel container (the responder event reached no one on 17.15)
         Class pc = NSClassFromString(@"YTEngagementPanelMultipleStacksContainerViewController");
@@ -9687,8 +10309,9 @@ static void TROpenCommentsPanel(UIView *from, id responder) {
                 NSLog(@"[TubeReplacer] comments teaser: container knows %@", ks);
                 if (hit && ![hit isEqual:pid]) {
                     b = [NSMutableData data];
+                    if (majorVersion() >= 15 && majorVersion() <= 19 && panelJ) TREncodeMessage(@{ @"showEngagementPanelEndpoint": @{ @"panelIdentifier": hit, @"engagementPanel": @{ @"engagementPanelSectionListRenderer": panelJ } } }, cc, b, st, 0); else
                     TREncodeMessage(@{ @"showEngagementPanelEndpoint": @{ @"panelIdentifier": hit } }, cc, b, st, 0);
-                    cmd = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(cc, @selector(parseFromData:error:), b, NULL);
+                    cmd = parseCmd(b);
                 }
             } @catch (NSException *e) {}
             BOOL ok = ((BOOL (*)(id, SEL, id))objc_msgSend)(found, @selector(handleShowEngagementPanelCommand:), cmd);
@@ -9702,6 +10325,204 @@ static void TROpenCommentsPanel(UIView *from, id responder) {
         NSLog(@"[TubeReplacer] comments teaser: opening the comments panel");
     } @catch (NSException *x) { NSLog(@"[TubeReplacer] comments teaser: %@", x); }
 }
+// send the app a navigation command (browseEndpoint) as if a link was tapped in `from`
+static void TRSendBrowseCommand(NSString *browseId, UIView *from, id responder) {
+    @try {
+        TRStats *st = [[[TRStats alloc] init] autorelease];
+        NSMutableData *b = [NSMutableData data];
+        Class cc = NSClassFromString(@"YTICommand");
+        TREncodeMessage(@{ @"browseEndpoint": @{ @"browseId": browseId } }, cc, b, st, 0);
+        Class greg = NSClassFromString(@"GoogleGlobalExtensionRegistry");
+        id reg = [greg respondsToSelector:@selector(extensionRegistry)] ? [greg performSelector:@selector(extensionRegistry)] : nil;
+        id cmd = reg ? ((id (*)(id, SEL, id, id, NSError **))objc_msgSend)(cc, @selector(parseFromData:extensionRegistry:error:), b, reg, NULL)
+                     : ((id (*)(id, SEL, id, NSError **))objc_msgSend)(cc, @selector(parseFromData:error:), b, NULL);
+        Class ev = NSClassFromString(@"YTCommandResponderEvent");
+        if (!cmd || !ev) return;
+        id e = ((id (*)(id, SEL, id, id, id, id))objc_msgSend)(ev, @selector(eventWithCommand:fromView:displayTitle:firstResponder:), cmd, from, nil, responder);
+        [e performSelector:@selector(send)];
+    } @catch (NSException *x) { NSLog(@"[TubeReplacer] browse command %@: %@", browseId, x); }
+}
+
+// iPad 16.x home grid: the real app's cards have the channel picture left of the title. 16.45's grid card (YTGridVideoView) only
+// draws it in its wide "expanded" layout (cells over 492 pt), so it is added to the regular layout here: a round picture at
+// the title's left, the title and the line under it moved over to make room
+static const char kTRLiveDotKey = 0;
+static const char kTRLiveRingKey = 0;
+// live channels: a red ring around the picture (the app's own "live" status draws a red dot instead)
+static void TRPaintLiveDot(UIView *av) {
+    @try {
+        BOOL live = [objc_getAssociatedObject(av, &kTRLiveDotKey) boolValue];
+        CAShapeLayer *ring = objc_getAssociatedObject(av, &kTRLiveRingKey);
+        Ivar ii = class_getInstanceVariable([av class], "_avatarImageView");
+        UIView *img = ii ? object_getIvar(av, ii) : nil;
+        if (!live || ![img isKindOfClass:[UIView class]]) { ring.hidden = YES; return; }
+        if (!ring) {
+            ring = [CAShapeLayer layer];
+            ring.fillColor = [UIColor clearColor].CGColor;
+            ring.strokeColor = [UIColor colorWithRed:0.9 green:0.13 blue:0.13 alpha:1].CGColor;
+            ring.lineWidth = 2;
+            [av.layer addSublayer:ring];
+            objc_setAssociatedObject(av, &kTRLiveRingKey, ring, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        CGRect f = [img convertRect:img.bounds toView:av];
+        CGRect rr = CGRectInset(f, -2.5, -2.5);
+        ring.frame = av.bounds;
+        ring.path = [UIBezierPath bezierPathWithOvalInRect:rr].CGPath;
+        ring.hidden = NO;
+        Ivar si = class_getInstanceVariable([av class], "_statusView");
+        UIView *dot = si ? object_getIvar(av, si) : nil;
+        if ([dot isKindOfClass:[UIView class]]) dot.hidden = YES;
+    } @catch (NSException *e) {}
+}
+%group SubStripLive
+%hook YTChannelListSubMenuAvatarViewController
+- (void)loadWithModel:(id)model {
+    %orig;
+    @try {
+        NSString *cid = nil;
+        id ep = [model respondsToSelector:@selector(navigationEndpoint)] ? [model performSelector:@selector(navigationEndpoint)] : nil;
+        id be = [ep respondsToSelector:@selector(browseEndpoint)] ? [ep performSelector:@selector(browseEndpoint)] : nil;
+        if ([be respondsToSelector:@selector(browseId)]) cid = [be performSelector:@selector(browseId)];
+        BOOL live; @synchronized (TRLiveStripCids()) { live = [cid length] && [TRLiveStripCids() containsObject:cid]; }
+        UIView *v = [(UIViewController *)self view];
+        if (v) { objc_setAssociatedObject(v, &kTRLiveDotKey, @(live), OBJC_ASSOCIATION_RETAIN_NONATOMIC); TRPaintLiveDot(v); [v setNeedsLayout]; }
+    } @catch (NSException *e) {}
+}
+%end
+%hook YTChannelListSubMenuAvatarView
+- (void)layoutSubviews { %orig; TRPaintLiveDot((UIView *)self); }
+- (void)setStatus:(int)st { %orig; TRPaintLiveDot((UIView *)self); }
+- (void)pageStyleDidChange:(NSInteger)st { %orig; TRPaintLiveDot((UIView *)self); }
+%end
+%end
+// 11.x - 13.x subscriptions strip in the dark theme: the app's pageStyleDidChange: repaints only the background, so the fade at the
+// right edge stays white and the "all channels" arrow stays black. Repaint both from the strip's own background colour.
+static void TRFixSubStripColors(UIView *v) {
+    @try {
+        UIColor *bg = v.backgroundColor;
+        CGFloat r = 1, g = 1, b = 1, a = 1, w = 1;
+        if (!bg) return;
+        if (![bg getRed:&r green:&g blue:&b alpha:&a]) { if ([bg getWhite:&w alpha:&a]) r = g = b = w; else return; }
+        BOOL dark = (0.299 * r + 0.587 * g + 0.114 * b) < 0.5;
+        Ivar gi = class_getInstanceVariable([v class], "_gradient");
+        CAGradientLayer *gl = gi ? object_getIvar(v, gi) : nil;
+        if ([gl isKindOfClass:[CAGradientLayer class]] && [gl.colors count]) {
+            NSMutableArray *cs = [NSMutableArray array];
+            for (id c in gl.colors) [cs addObject:(id)[[UIColor colorWithRed:r green:g blue:b alpha:CGColorGetAlpha((CGColorRef)c)] CGColor]];
+            gl.colors = cs;
+        }
+        Ivar ai = class_getInstanceVariable([v class], "_channelArrow");
+        UIButton *arrow = ai ? object_getIvar(v, ai) : nil;
+        if ([arrow isKindOfClass:[UIButton class]]) {
+            UIImage *im = [arrow imageForState:UIControlStateNormal];
+            if (im && [im respondsToSelector:@selector(imageWithRenderingMode:)]) {
+                if (im.renderingMode != UIImageRenderingModeAlwaysTemplate) [arrow setImage:[im imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate] forState:UIControlStateNormal];
+                arrow.tintColor = dark ? [UIColor colorWithWhite:0.67 alpha:1] : [UIColor colorWithWhite:0.38 alpha:1];
+            }
+        }
+    } @catch (NSException *e) {}
+}
+%group SubStripDark
+%hook YTChannelListSubMenuView
+- (void)layoutSubviews { %orig; TRFixSubStripColors((UIView *)self); }
+- (void)pageStyleDidChange:(NSInteger)style { %orig; TRFixSubStripColors((UIView *)self); }
+%end
+%end
+
+static const char kTRGridAvatarKey, kTRGridAvatarURLKey;
+static NSCache *TRAvatarCache(void) { static NSCache *c = nil; if (!c) c = [[NSCache alloc] init]; return c; }
+%group GridAvatars
+%hook YTGridVideoView
+- (void)layoutSubviews_regular {
+    %orig;
+    @try {
+        UIView *me = (UIView *)self;
+        id entry = [self respondsToSelector:@selector(entry)] ? [self performSelector:@selector(entry)] : nil;
+        NSString *u = nil;
+        if ([entry respondsToSelector:@selector(channelThumbnail)]) {
+            id ct = [entry performSelector:@selector(channelThumbnail)];
+            NSArray *ts = [ct respondsToSelector:@selector(thumbnailsArray)] ? [ct performSelector:@selector(thumbnailsArray)] : nil;
+            id t = [ts firstObject];
+            u = [t respondsToSelector:@selector(URL)] ? [[t performSelector:@selector(URL)] description] : ([t respondsToSelector:@selector(url)] ? [[t performSelector:@selector(url)] description] : nil);
+        }
+        UIImageView *av = objc_getAssociatedObject(self, &kTRGridAvatarKey);
+        UIView *title = [self respondsToSelector:@selector(titleLabel)] ? [self performSelector:@selector(titleLabel)] : nil;
+        UIView *sub = [self respondsToSelector:@selector(subtitleView)] ? [self performSelector:@selector(subtitleView)] : nil;
+        if (![u length] || !title) { av.hidden = YES; return; }
+        if ([u hasPrefix:@"//"]) u = [@"https:" stringByAppendingString:u];
+        CGFloat d = 36, gap = 12;
+        if (!av) {
+            av = [[[UIImageView alloc] initWithFrame:CGRectZero] autorelease];
+            av.contentMode = UIViewContentModeScaleAspectFill;
+            av.clipsToBounds = YES; av.layer.cornerRadius = d / 2;
+            av.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.25];
+            [me addSubview:av];
+            objc_setAssociatedObject(self, &kTRGridAvatarKey, av, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        av.hidden = NO;
+        CGRect tf = title.frame;
+        av.frame = CGRectMake(tf.origin.x, tf.origin.y + 2, d, d);
+        title.frame = CGRectMake(tf.origin.x + d + gap, tf.origin.y, MAX(0, tf.size.width - d - gap), tf.size.height);
+        if (sub) { CGRect sf = sub.frame; sub.frame = CGRectMake(sf.origin.x + d + gap, sf.origin.y, MAX(0, sf.size.width - d - gap), sf.size.height); }
+        if (![objc_getAssociatedObject(self, &kTRGridAvatarURLKey) isEqual:u]) {
+            objc_setAssociatedObject(self, &kTRGridAvatarURLKey, u, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            UIImage *cached = [TRAvatarCache() objectForKey:u];
+            av.image = cached;
+            if (!cached) {
+                NSURLRequest *rq = [NSURLRequest requestWithURL:[NSURL URLWithString:u] cachePolicy:NSURLRequestReturnCacheDataElseLoad timeoutInterval:15];
+                [NSURLConnection sendAsynchronousRequest:rq queue:[NSOperationQueue mainQueue] completionHandler:^(NSURLResponse *r, NSData *dt, NSError *e) {
+                    UIImage *img = [dt length] ? [UIImage imageWithData:dt] : nil;
+                    if (!img) return;
+                    [TRAvatarCache() setObject:img forKey:u];
+                    if ([objc_getAssociatedObject(self, &kTRGridAvatarURLKey) isEqual:u]) av.image = img;
+                }];
+            }
+        }
+    } @catch (NSException *e) {}
+}
+%end
+%end
+
+// iPad 16.x Library in two panes, like the real app: the library list on the left, the page it opens (History first) on the right.
+// 16.45 only builds its split screen (YTRefactoredWrapperSplitViewController) for Settings; built here the same way for the
+// Library page, after which the app's navigation shows the pages the list opens in the split's right pane.
+static const char kTRLibrarySplitKey;
+%group LibrarySplit
+%hook YTBrowseViewController
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    @try {
+        if (objc_getAssociatedObject(self, &kTRLibrarySplitKey)) return;
+        NSString *bid = [self respondsToSelector:@selector(browseIdentifier)] ? [[self performSelector:@selector(browseIdentifier)] description] : nil;
+        if (![bid isEqualToString:@"FElibrary"]) return;
+        objc_setAssociatedObject(self, &kTRLibrarySplitKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UIViewController *me = (UIViewController *)self;
+        UINavigationController *nav = me.navigationController;
+        Class sc = NSClassFromString(@"YTRefactoredWrapperSplitViewController");
+        if (!nav || !sc || [nav.viewControllers count] != 1) { NSLog(@"[TubeReplacer] library split: not the tab's own page (%lu)", (unsigned long)[nav.viewControllers count]); return; }
+        for (UIViewController *p = me.parentViewController; p; p = p.parentViewController) if ([p isKindOfClass:sc]) return;
+        id pr = [self respondsToSelector:@selector(parentResponder)] ? [self performSelector:@selector(parentResponder)] : nil;
+        id split = [[[sc alloc] performSelector:@selector(initWithParentResponder:) withObject:pr] autorelease];
+        if (!split) return;
+        [me retain];
+        [me willMoveToParentViewController:nil];
+        [me.view removeFromSuperview];
+        [me removeFromParentViewController];
+        if ([me respondsToSelector:@selector(setShowViewControllerDelegate:)]) [me performSelector:@selector(setShowViewControllerDelegate:) withObject:split];
+        [split performSelector:@selector(setContent:) withObject:me];
+        if ([split respondsToSelector:@selector(setDisableDefaultNavigationBarItem:)]) ((void (*)(id, SEL, BOOL))objc_msgSend)(split, @selector(setDisableDefaultNavigationBarItem:), YES);
+        [(UIViewController *)split setTitle:@"Library"];
+        [nav setViewControllers:@[ split ] animated:NO];
+        [me release];
+        NSLog(@"[TubeReplacer] library split: library list on the left, opening History on the right");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            TRSendBrowseCommand(@"FEhistory", me.view, me);
+        });
+    } @catch (NSException *e) { NSLog(@"[TubeReplacer] library split: %@", e); }
+}
+%end
+%end
+
 %group CommentsTeaser
 %hook YTCommentsHeaderCellController
 - (void)setCell:(id)cell {
@@ -9769,7 +10590,7 @@ static void TROpenCommentsPanel(UIView *from, id responder) {
             [hit addTarget:self action:@selector(tr_teaserTap:) forControlEvents:UIControlEventTouchUpInside];
             [me addSubview:hit];
         }
-        TRSetFrame(hit, CGRectMake(0, 0, W, ry - 2));
+        TRSetFrame(hit, CGRectMake(0, 0, W, (majorVersion() >= 15 && majorVersion() <= 19) ? me.bounds.size.height : ry - 2)); // 15-19: the whole teaser (box too) opens the comments
         [me bringSubviewToFront:hit];
     } @catch (NSException *e) {}
 }
@@ -9821,6 +10642,70 @@ static void TROpenCommentsPanel(UIView *from, id responder) {
 // YouTube Kids: it has no quality menu, and its automatic choice first drops every stream bigger than the screen (and HD on
 // cellular), so the HD streams the tweak adds never got picked. Keep them all: it then takes the best one (up to its own cap),
 // the way the main app plays HD
+// 14.x: the home page's big video cards sit tight one under the other; a little more room below each card
+// 14.x fullscreen: the related videos strip that peeks under the player bar ("swipe up for more videos").
+// The app decides from its server config, which no longer comes: turn on the flags that let it show (and place it
+// inside the safe area on notched phones), and log what the strip is given.
+static BOOL TRYes(id self, SEL _cmd) { return YES; }
+static BOOL TRNo(id self, SEL _cmd) { return NO; }
+static void TRForceConfigFlag(NSString *cls, NSString *sel, BOOL on) {
+    Class c = NSClassFromString(cls);
+    SEL s = NSSelectorFromString(sel);
+    if (!c) return;
+    // protobuf getters are added on first use: putting ours in first means the app reads this value
+    Method m = class_getInstanceMethod(c, s);
+    if (m) method_setImplementation(m, on ? (IMP)TRYes : (IMP)TRNo);
+    else class_addMethod(c, s, on ? (IMP)TRYes : (IMP)TRNo, "c@:");
+}
+%group V14Relateds
+%hook YTRelatedVideosViewController
+// the app switches the strip off (enabled=0) for want of the server's fullscreen-engagement config: keep it on whenever
+// it has videos to show
+- (void)setEnabled:(BOOL)e {
+    BOOL has = NO;
+    @try { has = [[[self valueForKey:@"relatedVideosRenderer"] valueForKey:@"resultsArray"] count] > 0; } @catch (NSException *ex) {}
+    static int n = 0;
+    if (n++ < 6) NSLog(@"[TubeReplacer] fullscreen relateds: app says enabled=%d, videos=%d -> %d", e, has, e || has);
+    %orig(e || has);
+}
+- (void)setRelatedVideosRenderer:(id)r {
+    static int n = 0;
+    NSUInteger cnt = 0;
+    @try { cnt = [[r valueForKey:@"resultsArray"] count]; } @catch (NSException *e) {}
+    if (n++ < 6) NSLog(@"[TubeReplacer] fullscreen relateds: %lu video(s)", (unsigned long)cnt);
+    %orig;
+    if (cnt && [self respondsToSelector:@selector(setEnabled:)]) ((void (*)(id, SEL, BOOL))objc_msgSend)(self, @selector(setEnabled:), YES);
+    if (cnt && [self respondsToSelector:@selector(showRelatedVideosIfEnabled)]) ((void (*)(id, SEL))objc_msgSend)(self, @selector(showRelatedVideosIfEnabled));
+    if (cnt) {
+        // where the strip is (diagnostic): attached to a window? hidden? its size?
+        id me = [self retain];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            @try {
+                UIView *v = [me respondsToSelector:@selector(relatedVideosView)] ? [me performSelector:@selector(relatedVideosView)] : nil;
+                if (!v && [me isKindOfClass:[UIViewController class]]) v = [(UIViewController *)me view];
+                CGRect f = v ? [v convertRect:[v bounds] toView:nil] : CGRectZero;
+                NSMutableString *chain = [NSMutableString string];
+                int d = 0; for (UIView *x = [v superview]; x && d < 6; x = [x superview], d++) [chain appendFormat:@" < %@", NSStringFromClass([x class])];
+                NSLog(@"[TubeReplacer] fullscreen relateds view: %@ window=%@ frame=(%d,%d %dx%d) hidden=%d alpha=%.2f%@", v ? NSStringFromClass([v class]) : @"none",
+                      [v window] ? @"yes" : @"no", (int)f.origin.x, (int)f.origin.y, (int)f.size.width, (int)f.size.height, [v isHidden], [v alpha], chain);
+            } @catch (NSException *e) {}
+            [me release];
+        });
+    }
+}
+%end
+%end
+
+%group V14CardSpace
+%hook YTVideoWithContextNode
++ (CGSize)cellSizeForEntry:(id)entry size:(CGSize)size {
+    CGSize r = %orig;
+    if (r.height > 0) r.height += 14;
+    return r;
+}
+%end
+%end
+
 %group KidsHD
 %hook MLStreamManifest
 - (id)filterStreamsByScreenSizeAndNetworkStatus:(id)status requiresHLSOnCellNetworks:(BOOL)hls {
@@ -10092,6 +10977,123 @@ static void TRApplySwitchLook(id self) {
         if (list && [sw respondsToSelector:@selector(sizeToFit)]) { [sw sizeToFit]; if ([box respondsToSelector:@selector(setNeedsLayout)]) [box setNeedsLayout]; }
     } @catch (NSException *e) {}
 }
+
+// 16.x top bar bell: the header's own notifications button (made with +[YTUIResources bellOutline]) gets the server's button
+// renderer in -loadTopbar:, whose icon 16.45 cannot draw: give it back the app's bell image
+static void TRFixHeaderBell(id hdr) {
+    @try {
+        Ivar iv = class_getInstanceVariable([hdr class], "_notificationButton");
+        UIButton *btn = iv ? object_getIvar(hdr, iv) : nil;
+        if (![btn isKindOfClass:[UIButton class]]) { static int m = 0; if (m++ < 3) NSLog(@"[TubeReplacer] top bar bell: %@ has no notifications button", NSStringFromClass([hdr class])); return; }
+        Class res = NSClassFromString(@"YTUIResources");
+        UIImage *img = nil;
+        if ([res respondsToSelector:@selector(bellOutline)]) img = [res performSelector:@selector(bellOutline)];
+        if (!img && [res respondsToSelector:@selector(notificationsImage)]) img = [res performSelector:@selector(notificationsImage)];
+        if (img) [btn setImage:img forState:UIControlStateNormal];
+        [btn setBackgroundColor:[UIColor clearColor]];
+        static int n = 0;
+        if (n++ < 3) NSLog(@"[TubeReplacer] top bar bell: %@ image on the notifications button (hidden=%d, background %@, layer %@ r=%.0f)", img ? @"app's bell" : @"no", [btn isHidden], [btn backgroundColor], [[btn layer] backgroundColor] ? @"filled" : @"clear", [[btn layer] cornerRadius]);
+    } @catch (NSException *e) {}
+}
+%group TopbarBell16
+// the refactored header (YTRefactoredHeaderContentComboViewController) hands the server's top bar buttons to the right-hand
+// buttons as "dynamic" buttons: give the notifications one the app's bell image
+%hook YTRightNavigationButtons
+- (void)setDynamicButtons:(NSArray *)b {
+    %orig;
+    static int n = 0;
+    for (id x in ([b isKindOfClass:[NSArray class]] ? b : @[])) {
+        if (![x isKindOfClass:[UIButton class]]) continue;
+        NSString *lab = [x accessibilityLabel];
+        if (n < 6) { n++; NSLog(@"[TubeReplacer] top bar dynamic button %@ label=%@", NSStringFromClass([x class]), lab); }
+        if ([lab rangeOfString:@"otification"].location == NSNotFound) continue;
+        Class res = NSClassFromString(@"YTUIResources");
+        UIImage *img = [res respondsToSelector:@selector(bellOutline)] ? [res performSelector:@selector(bellOutline)] : nil;
+        if (!img && [res respondsToSelector:@selector(notificationsImage)]) img = [res performSelector:@selector(notificationsImage)];
+        if (img) [(UIButton *)x setImage:img forState:UIControlStateNormal];
+        [(UIButton *)x setBackgroundColor:[UIColor clearColor]];
+    }
+}
+%end
+%hook YTHeaderContentComboViewController
+- (void)loadTopbar:(id)t { %orig; TRFixHeaderBell(self); }
+%end
+%hook YTHeaderViewController
+- (void)loadTopbar:(id)t { %orig; TRFixHeaderBell(self); }
+%end
+%end
+
+// 15.x/16.x: -[YTMainAppVideoPlayerOverlayViewController didPressPlay:] does nothing while _playerState is 8 (error) and the
+// error is not "recoverable": the play button is dead after a failed first stream even though another one could play.
+// Send the app's own tap-to-retry event then (what it does for a recoverable error).
+static long long TROverlayState(id vc) {
+    Ivar iv = class_getInstanceVariable([vc class], "_playerState");
+    return iv ? *(long long *)((char *)(__bridge void *)vc + ivar_getOffset(iv)) : -1;
+}
+%group PlayRetry
+%hook YTMainAppVideoPlayerOverlayViewController
+- (void)didPressPlay:(id)sender {
+    long long stt = TROverlayState(self);
+    id err = nil; @try { Ivar ei = class_getInstanceVariable([self class], "_error"); err = ei ? object_getIvar(self, ei) : nil; } @catch (NSException *e) {}
+    BOOL rec = [err respondsToSelector:@selector(playbackErrorIsRecoverable)] ? ((BOOL (*)(id, SEL))objc_msgSend)(err, @selector(playbackErrorIsRecoverable)) : NO;
+    NSLog(@"[TubeReplacer] play button: state=%lld error=%@ recoverable=%d", stt, err ? [err description] : @"-", rec);
+    if (stt == 8 && !rec) {
+        Class ev = NSClassFromString(@"YTPlayerTapToRetryResponderEvent");
+        if ([ev respondsToSelector:@selector(eventWithFirstResponder:)]) {
+            id e = [ev performSelector:@selector(eventWithFirstResponder:) withObject:self];
+            [e performSelector:@selector(send)];
+            NSLog(@"[TubeReplacer] play button: error state, sent tap-to-retry");
+            return;
+        }
+    }
+    %orig;
+}
+- (void)didPressPause:(id)sender { NSLog(@"[TubeReplacer] pause button: state=%lld", TROverlayState(self)); %orig; }
+// the center play / pause button: 15.x/16.x pick a controls visibility without it while the full screen engagement overlay
+// (the bar the bridge adds) says it is available / expanded, so the button never shows outside full screen
+- (BOOL)shouldShowCenterControls {
+    BOOL r = %orig;
+    if (r) return r;
+    BOOL end = [self respondsToSelector:@selector(isAutonavEndscreenActivated)] && ((BOOL (*)(id, SEL))objc_msgSend)(self, @selector(isAutonavEndscreenActivated));
+    long long vis = -1; @try { Ivar iv = class_getInstanceVariable([self class], "_videoControlsVisibility"); if (iv) vis = *(long long *)((char *)(__bridge void *)self + ivar_getOffset(iv)); } @catch (NSException *e) {}
+    static int n = 0;
+    if (n++ < 6) NSLog(@"[TubeReplacer] center controls: app says hidden (visibility %lld, end screen %d, state %lld)%@", vis, end, TROverlayState(self), end ? @"" : @" -> shown");
+    return !end;
+}
+- (void)playerDidFailWithError:(id)error { NSLog(@"[TubeReplacer] player overlay: failed %@", error); %orig; }
+%end
+%end
+// the center play / pause button only takes touches inside a rectangle of its _currentTapTargetSize around its middle; that size
+// comes from a server setting that no longer arrives, so it stays 0x0 and the button never gets a tap (15.x/16.x): use its bounds then
+%group PlaybackTapTarget
+%hook YTPlaybackButton
+- (BOOL)pointInside:(CGPoint)pt withEvent:(id)ev {
+    BOOL r = %orig;
+    if (r) return r;
+    CGSize ts = CGSizeZero;
+    @try { Ivar iv = class_getInstanceVariable([self class], "_currentTapTargetSize"); if (iv) ts = *(CGSize *)((char *)(__bridge void *)self + ivar_getOffset(iv)); } @catch (NSException *e) {}
+    if (ts.width >= 1 && ts.height >= 1) return r;
+    BOOL in = CGRectContainsPoint([(UIView *)self bounds], pt);
+    static int n = 0;
+    if (in && n++ < 3) NSLog(@"[TubeReplacer] play button: no tap target size (%.0fx%.0f), using its bounds", ts.width, ts.height);
+    return in;
+}
+%end
+%end
+// 16.x: at launch the Library tab is first answered by the app itself (its offline library, the phone list) instead of the server's
+// page: no local answer for the Library, it always loads from the bridge
+%group LibraryNoLocal
+%hook YTAppBrowseServiceLibraryResponseProvider
+- (void)getInitialResponseForBrowseRequest:(id)req withBrowseID:(NSString *)bid continuationToken:(id)tok withProviderBlock:(void (^)(id))block {
+    if (!tok && block) {
+        NSLog(@"[TubeReplacer] library: no local first answer for %@, loading it from the bridge", bid ?: @"(library)");
+        block(nil);
+        return;
+    }
+    %orig;
+}
+%end
+%end
 
 // The Shorts tab opens the Shorts player on top instead of a page, but the tab bar still marks Shorts as the selected tab.
 // Tapping a selected tab does nothing, so after closing the player Shorts could not be opened again: hand the tap the previous tab's state.
@@ -10418,16 +11420,27 @@ static void tr_bg(id self_, SEL _cmd, id httpReq, id authorizer, id completion, 
         }
         if (majorVersion() >= 11 && [NSClassFromString(@"YTCompactChannelCell") instancesRespondToSelector:@selector(enableSubscribeSwitch)]) { %init(CompactChannelLook); }
         if (NSClassFromString(@"YTSectionReloadCommandHandler")) %init(ChanChipReload);
+        if (majorVersion() == 14 && [NSClassFromString(@"YTVideoWithContextNode") respondsToSelector:@selector(cellSizeForEntry:size:)]) %init(V14CardSpace);
+        if (majorVersion() == 14 && NSClassFromString(@"YTRelatedVideosViewController")) {
+            TRForceConfigFlag(@"YTIMainAppHotConfig", @"iosEnableFullscreenRelatedsCustomSafeAreaInsets", YES);
+            TRForceConfigFlag(@"YTIMainAppHotConfig", @"iosEnableFullscreenRelatedsSwipeToExpandFix", YES);
+            TRForceConfigFlag(@"YTIMainAppHotConfig", @"disableFullscreenRelatedsForNonLandscapeMobile", NO);
+            TRForceConfigFlag(@"YTIMainAppColdConfig", @"fullscreenEngagementTapToOpenEnabled", YES);
+            %init(V14Relateds);
+        }
         if (TRIsKidsApp() && NSClassFromString(@"MLStreamManifest") && [NSClassFromString(@"MLStreamManifest") instancesRespondToSelector:@selector(filterStreamsByScreenSizeAndNetworkStatus:requiresHLSOnCellNetworks:)]) %init(KidsHD);
         if (TRWantsSortMenu() && [NSClassFromString(@"YTColdConfig") instancesRespondToSelector:@selector(isChannelSortEnabled)]) %init(ChannelSortFlag);
         if ((TRWantsPills() || TRPrePillEra()) && NSClassFromString(@"YTC4TabbedHeaderViewController")) %init(AboutTap);
-        if (TRPrePillEra() && NSClassFromString(@"YTCommentsHeaderView") && NSClassFromString(@"YTCommentsHeaderCellController")) %init(CommentsTeaser);
+        if ((TRPrePillEra() || (majorVersion() >= 15 && majorVersion() <= 19)) && NSClassFromString(@"YTCommentsHeaderView") && NSClassFromString(@"YTCommentsHeaderCellController")) %init(CommentsTeaser);
         if (TRWantsPills() && NSClassFromString(@"YTSlimVideoScrollableDetailsActionsView") && NSClassFromString(@"YTSlimVideoDetailsActionView")) { %init(PillBar); NSLog(@"[TubeReplacer] watch page: pill buttons on"); }
         if ([NSClassFromString(@"YTReelPlayerViewController") instancesRespondToSelector:@selector(showErrorViewWithError:errorType:)]
             && [NSClassFromString(@"YTReelPlayerViewController") instancesRespondToSelector:@selector(playbackController:didFailWithError:)]) { %init(ReelDiag); }
         if (0 && [NSClassFromString(@"YTReelShelfItemView") instancesRespondToSelector:@selector(reelThumbnail)]) { %init(ShortsShelfLook); } // videoType 2 does it properly
         { id d = [[NSUserDefaults standardUserDefaults] objectForKey:@"TRAutoplayOn"]; if (d) { gTRAutoplayOn = [d intValue] ? 1 : 0; gTRAutoplayExplicit = YES; } }
         if ([NSClassFromString(@"YTWatchPlaybackController") instancesRespondToSelector:@selector(shouldAutonavToNextVideo)]) { %init(AutoplayGate); }
+        if (majorVersion() >= 11 && majorVersion() <= 13 && [NSClassFromString(@"YTSettings") instancesRespondToSelector:@selector(autonavSettingsState)]
+            && [NSClassFromString(@"YTAutonavController") instancesRespondToSelector:@selector(playAutonav)]
+            && [NSClassFromString(@"YTAutonavEndscreenController") instancesRespondToSelector:@selector(shouldStartCountdown)]) { %init(Autoplay13); }
         if ([NSClassFromString(@"YTSettings") instancesRespondToSelector:@selector(isAutoplayEnabled)]) { %init(AutoplaySettings); }
         else if ([NSClassFromString(@"YTAutonavStateEntityModel") instancesRespondToSelector:@selector(isAutonavOn)]) { %init(AutoplayEntity); }
         { Class ov = NSClassFromString(@"YTMainAppVideoPlayerOverlayViewController");
@@ -10435,7 +11448,18 @@ static void tr_bg(id self_, SEL _cmd, id httpReq, id authorizer, id completion, 
         if (majorVersion() == 12 && NSClassFromString(@"YTCreatorEndscreenViewController")) { %init(EndCardImages); }
         if (NSClassFromString(@"YTAddToPlaylistController")) { %init(AddToDiag); }
         if (majorVersion() >= 15 && NSClassFromString(@"YTPivotBarViewController")) { %init(ShortsPivot); }
-        // 15.x/16.x top bar bell (TopbarBell) left off on request
+        if ((majorVersion() == 15 || majorVersion() == 16) && [NSClassFromString(@"YTMainAppVideoPlayerOverlayViewController") instancesRespondToSelector:@selector(didPressPlay:)]
+            && class_getInstanceVariable(NSClassFromString(@"YTMainAppVideoPlayerOverlayViewController"), "_playerState")) { %init(PlayRetry); }
+        if (class_getInstanceVariable(NSClassFromString(@"YTPlaybackButton"), "_currentTapTargetSize")) { %init(PlaybackTapTarget); }
+        if (majorVersion() >= 11 && majorVersion() <= 13 && NSClassFromString(@"YTChannelListSubMenuView")) { %init(SubStripDark); }
+        if (majorVersion() >= 11 && majorVersion() <= 13 && [NSClassFromString(@"YTChannelListSubMenuAvatarViewController") instancesRespondToSelector:@selector(loadWithModel:)]
+            && [NSClassFromString(@"YTChannelListSubMenuAvatarView") instancesRespondToSelector:@selector(setStatus:)] && 0) { %init(SubStripLive); } // red ring: off, the app's own red dot is wanted
+        if (majorVersion() == 16 && [[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad && [NSClassFromString(@"YTGridVideoView") instancesRespondToSelector:@selector(layoutSubviews_regular)]) { %init(GridAvatars); }
+        if (0 && majorVersion() == 16 && [[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad && NSClassFromString(@"YTRefactoredWrapperSplitViewController") // off: the split lost the top bar and its taps
+            && [NSClassFromString(@"YTBrowseViewController") instancesRespondToSelector:@selector(browseIdentifier)]) { %init(LibrarySplit); }
+        if ((majorVersion() == 15 || majorVersion() == 16) && [NSClassFromString(@"YTAppBrowseServiceLibraryResponseProvider") instancesRespondToSelector:@selector(getInitialResponseForBrowseRequest:withBrowseID:continuationToken:withProviderBlock:)]) { %init(LibraryNoLocal); }
+        // 15.x top bar bell left off on request; 16.x gets its own bell from the top bar renderer (see the mobileTopbarRenderer buttons)
+        if (majorVersion() >= 15 && majorVersion() <= 19 && NSClassFromString(@"YTHeaderContentComboViewController") && NSClassFromString(@"YTHeaderViewController") && NSClassFromString(@"YTUIResources")) { %init(TopbarBell16); }
         if (majorVersion() == 10 && NSClassFromString(@"GOOActionSheet")) { %init(SheetDiag); NSLog(@"[TubeReplacer] add-to diagnostics installed"); }
         if (majorVersion() == 11 && NSClassFromString(@"YTCompactPlaylistCell") && NSClassFromString(@"YTPlaylistThumbnailView")) { %init(AccountPlaylists); }
         if (NSClassFromString(@"YTTeaserRepliesView") && NSClassFromString(@"YTCommentThreadCellController")) {

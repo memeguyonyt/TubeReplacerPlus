@@ -436,9 +436,9 @@ static id TRSelfWithMode(UIImage *self, SEL _cmd, NSInteger mode) { return self;
 
 __attribute__((constructor(101))) static void TRInstallIOS4Polyfills(void) {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-    // iOS 4 only (and only where really missing): on iOS 5 and later nothing here is added or changed
-    float ios = [[[UIDevice currentDevice] systemVersion] floatValue];
-    if (ios > 0 && ios < 5.0) {
+    // iOS 4 only (and only where really missing): on iOS 5 and later nothing here is added or changed.
+    // Decided without touching UIKit (this runs while the app is still loading): NSJSONSerialization exists from iOS 5.
+    if (!objc_getClass("NSJSONSerialization")) {
         TRAddClassIfMissing([NSURLConnection class], @selector(sendAsynchronousRequest:queue:completionHandler:), (IMP)TRSendAsync, "v@:@@@?");
         Class color = objc_getClass("UIColor");
         TRAddIfMissing(color, @selector(getRed:green:blue:alpha:), (IMP)TRGetRGBA, "c@:^f^f^f^f");

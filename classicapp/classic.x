@@ -227,30 +227,58 @@ static id TRCMakeVideo(NSString *vid, NSString *title, NSString *author, unsigne
     NSURL *content = streamURL ?: [NSURL URLWithString:[NSString stringWithFormat:@"http://%@/%@", kTRCResolveHost, vid]];
     NSURL *thumb = [NSURL URLWithString:[NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hqdefault.jpg", vid]];
     NSURL *info = [NSURL URLWithString:[NSString stringWithFormat:@"https://www.youtube.com/watch?v=%@", vid]];
-    YTVideo *v = [[NSClassFromString(@"YTVideo") alloc] initWithID:vid
-                                                             title:title
-                                                       dateUpdated:date
-                                                         dateAdded:date
-                                                   videoReferences:TRCReferences(content, duration)
-                                                           infoURL:info
-                                                  videoDescription:desc ?: @""
-                                                          category:@""
-                                                              tags:@[]
-                                                            author:author
-                                                      thumbnailURL:thumb
-                                                          numLikes:0
-                                                       numDislikes:0
-                                                     numberOfViews:views
-                                                       batchStatus:0
-                                                       commentsURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://gdata.youtube.com/feeds/api/videos/%@/comments", vid]]
-                                                           editURL:nil
-                                                        ratingsURL:nil
-                                                       captionsURL:nil
-                                                           shortID:vid
-                                                        unplayable:nil
-                                                      isProcessing:NO
-                                                           privacy:0
-                                               restrictedCountries:nil];
+    NSURL *comments = [NSURL URLWithString:[NSString stringWithFormat:@"http://gdata.youtube.com/feeds/api/videos/%@/comments", vid]];
+    Class vc = NSClassFromString(@"YTVideo");
+    SEL full = @selector(initWithID:title:dateUpdated:dateAdded:videoReferences:infoURL:videoDescription:category:tags:author:thumbnailURL:numLikes:numDislikes:numberOfViews:batchStatus:commentsURL:editURL:ratingsURL:captionsURL:shortID:unplayable:isProcessing:privacy:restrictedCountries:);
+    if ([vc instancesRespondToSelector:full]) {
+        YTVideo *v = [[vc alloc] initWithID:vid title:title dateUpdated:date dateAdded:date videoReferences:TRCReferences(content, duration)
+                                     infoURL:info videoDescription:desc ?: @"" category:@"" tags:@[] author:author thumbnailURL:thumb
+                                    numLikes:0 numDislikes:0 numberOfViews:views batchStatus:0 commentsURL:comments editURL:nil ratingsURL:nil
+                                 captionsURL:nil shortID:vid unplayable:nil isProcessing:NO privacy:0 restrictedCountries:nil];
+        return [v autorelease];
+    }
+    // older YouTube frameworks (iOS 4) have a shorter initializer: find it and fill each part by its name
+    static SEL initSel = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        unsigned n = 0; Method *ms = class_copyMethodList(vc, &n);
+        unsigned best = 0;
+        for (unsigned i = 0; i < n; i++) {
+            NSString *nm = NSStringFromSelector(method_getName(ms[i]));
+            if (![nm hasPrefix:@"initWithID:title:"]) continue;
+            unsigned parts = (unsigned)[[nm componentsSeparatedByString:@":"] count];
+            if (parts > best) { best = parts; initSel = method_getName(ms[i]); }
+        }
+        free(ms);
+        NSLog(@"[TubeReplacerClassic] YTVideo initializer: %@", initSel ? NSStringFromSelector(initSel) : @"none found");
+    });
+    if (!initSel) return nil;
+    NSDictionary *vals = @{ @"ID": vid, @"title": title ?: @"", @"dateUpdated": date ?: [NSDate date], @"dateAdded": date ?: [NSDate date],
+                            @"videoReferences": TRCReferences(content, duration) ?: @[], @"infoURL": info, @"videoDescription": desc ?: @"",
+                            @"description": desc ?: @"", @"category": @"", @"tags": @[], @"author": author ?: @"", @"thumbnailURL": thumb,
+                            @"numberOfViews": @(views), @"viewCount": @(views), @"commentsURL": comments, @"shortID": vid, @"duration": @(duration) };
+    id obj = [vc alloc];
+    NSMethodSignature *sig = [obj methodSignatureForSelector:initSel];
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    [inv setTarget:obj]; [inv setSelector:initSel];
+    NSArray *keys = [NSStringFromSelector(initSel) componentsSeparatedByString:@":"];
+    for (NSUInteger i = 0; i + 2 < [sig numberOfArguments] && i < [keys count]; i++) {
+        NSString *k = keys[i];
+        if (i == 0 && [k hasPrefix:@"initWith"]) k = [k substringFromIndex:8];
+        id v = vals[k];
+        const char *t = [sig getArgumentTypeAtIndex:i + 2];
+        while (*t && strchr("rnNoORV", *t)) t++;
+        NSUInteger at = i + 2;
+        if (*t == '@') { id o = [v isKindOfClass:[NSNumber class]] ? nil : v; [inv setArgument:&o atIndex:at]; }
+        else if (*t == 'c' || *t == 'C' || *t == 'B') { char c = 0; [inv setArgument:&c atIndex:at]; }
+        else if (*t == 'i' || *t == 'I' || *t == 'l' || *t == 'L') { int x = [v isKindOfClass:[NSNumber class]] ? [v intValue] : 0; [inv setArgument:&x atIndex:at]; }
+        else if (*t == 'q' || *t == 'Q') { long long x = [v isKindOfClass:[NSNumber class]] ? [v longLongValue] : 0; [inv setArgument:&x atIndex:at]; }
+        else if (*t == 'f') { float x = [v isKindOfClass:[NSNumber class]] ? [v floatValue] : 0; [inv setArgument:&x atIndex:at]; }
+        else if (*t == 'd') { double x = [v isKindOfClass:[NSNumber class]] ? [v doubleValue] : 0; [inv setArgument:&x atIndex:at]; }
+        else { NSLog(@"[TubeReplacerClassic] YTVideo initializer: part %@ has type %s", k, t); [obj release]; return nil; }
+    }
+    [inv invoke];
+    id v = nil; [inv getReturnValue:&v];
     return [v autorelease];
 }
 
@@ -311,7 +339,7 @@ static NSDictionary *TRCTXCallTok(NSString *endpoint, NSDictionary *body, int c,
     [req setValue:@"https://www.youtube.com" forHTTPHeaderField:@"Origin"];
     [req setValue:lang forHTTPHeaderField:@"Accept-Language"];
     if ([gTRCVisitor length]) [req setValue:gTRCVisitor forHTTPHeaderField:@"X-Goog-Visitor-Id"];
-    if ([token length]) [req setValue:[NSString stringWithFormat:@"Bearer %@", token] forHTTPHeaderField:@"Authorization"];
+    if ([token length]) TRCAuthorizeWebRequest(req); // the account's cookies (web sign-in) or its OAuth token
     NSHTTPURLResponse *resp = nil;
     NSData *d = [NSURLConnection sendSynchronousRequest:req returningResponse:&resp error:nil];
     if ([token length]) NSLog(@"[TubeReplacerClassic] web %@ (signed in) -> %ld, %lu bytes", endpoint, (long)[resp statusCode], (unsigned long)[d length]);
@@ -393,7 +421,13 @@ static NSURL *TRCResolveStream(NSString *vid) {
             NSDictionary *json = TRCSyncPlayerRequest(vid, c);
             if (json) url = TRCStreamFromPlayer(json);
             if (url) break;
+            NSLog(@"[TubeReplacerClassic] player (%@) for %@: %@ %@", c.name ?: @"?", vid,
+                  [TRJSONUtils stringFromJSON:json keyPath:@"playabilityStatus.status"] ?: (json ? @"no stream" : @"no answer"),
+                  [TRJSONUtils stringFromJSON:json keyPath:@"playabilityStatus.reason"] ?: @"");
         }
+        // those are turned down (bot check) on some setups: the visionOS client's 360p video + audio, joined on this device
+        // into a local HLS stream (what the HD setting uses; the classic player plays HLS)
+        if (!url) { url = TRCHDStream(vid, 360); if (url) NSLog(@"[TubeReplacerClassic] stream for %@ through the local 360p stream", vid); }
     }
     if (url) {
         NSLog(@"[TubeReplacerClassic] stream for %@ -> %@", vid, url);
@@ -450,6 +484,7 @@ static NSString *TRCXML(NSString *s) {
 }
 
 static NSDictionary *TRCSyncGET(NSString *url, NSString *token) {
+    if (TRCUsesCookies()) return nil; // the Data API takes OAuth tokens only: the InnerTube fallbacks answer instead
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20.0];
     [r setValue:[NSString stringWithFormat:@"Bearer %@", token] forHTTPHeaderField:@"Authorization"];
@@ -747,6 +782,8 @@ static void TRCServeAccountList(id request, NSURLRequest *urlRequest) {
     NSString *path = [[urlRequest URL] path] ?: @"";
     BOOL playlists = [path rangeOfString:@"playlists"].location != NSNotFound;
     id req = [request retain];
+    NSLog(@"[TubeReplacerClassic] account list %@ for %@ (%@)", playlists ? @"playlists" : @"subscriptions", [request class],
+          TRCUsesCookies() ? @"web sign-in" : (TRCSignedIn() ? @"code sign-in" : @"signed out"));
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSData *atom = nil;
         NSString *token = TRCValidAccessToken();
@@ -1032,7 +1069,11 @@ static NSError *TRCCreateComment(NSString *vid, NSString *text) {
         TRCServeComments(self, NO);
         return;
     }
-    if ([self isKindOfClass:NSClassFromString(@"YTSubscriptionsRequest")]) {
+    NSString *upath = [[request URL] path] ?: @"";
+    if ([self isKindOfClass:NSClassFromString(@"YTSubscriptionsRequest")] ||
+        // the account's own lists asked for through another request class (the Playlists tab on some builds)
+        ([upath rangeOfString:@"/users/default/"].location != NSNotFound &&
+         ([upath hasSuffix:@"/subscriptions"] || [upath hasSuffix:@"/playlists"]))) {
         TRCServeAccountList(self, request);
         return;
     }
@@ -1144,9 +1185,11 @@ static char kTRCGotResponseKey;
     objc_setAssociatedObject(self, &kTRCGotResponseKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [self loadRequest:req withDelegate:delegate accountAuthRequired:NO];
     id me = [self retain]; id del = [delegate retain]; NSURLRequest *rq = [req copy];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    // iOS 4's YouTube framework never answers these requests itself: load them directly straight away there
+    int64_t wait = [[[UIDevice currentDevice] systemVersion] floatValue] < 5.0 ? (int64_t)(0.3 * NSEC_PER_SEC) : 10 * NSEC_PER_SEC;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait), dispatch_get_main_queue(), ^{
         if (!objc_getAssociatedObject(me, &kTRCGotResponseKey)) {
-            NSLog(@"[TubeReplacerClassic] no answer from the framework's connection after 10 s: loading %@ directly", [rq URL]);
+            NSLog(@"[TubeReplacerClassic] no answer from the framework's connection: loading %@ directly", [rq URL]);
             [[TRCDirectLoader alloc] initWithRequest:rq owner:me delegate:del start:start]; // releases itself
         }
         [me release]; [del release]; [rq release];

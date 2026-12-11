@@ -212,7 +212,7 @@
     } else if ([unit hasPrefix:@"day"]) {
         [offset setDay:-value];
     } else if ([unit hasPrefix:@"week"]) {
-        [offset setWeekOfYear:-value];
+        [offset setDay:-value * 7]; // (setWeekOfYear: is iOS 5+)
     } else if ([unit hasPrefix:@"month"]) {
         [offset setMonth:-value];
     } else if ([unit hasPrefix:@"year"]) {
