@@ -170,15 +170,21 @@ static void TRProxyFormats(NSMutableDictionary *json, NSString *videoID, Youtube
         NSString *url = f[@"url"], *itag = [f[@"itag"] description];
         NSString *ua = client.useragent;
         NSString *(^refresh)(void) = ^NSString *{
-            __block NSString *fresh = nil;
+            // the answer goes into a heap box both sides own: a late callback must not write into this (gone) stack frame
+            NSMutableArray *box = [[NSMutableArray alloc] init];
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            dispatch_retain(sem); [box retain];
             TRFetchPlayerEx(videoID, @[client], 0, nil, signedIn, ^(NSDictionary *j, NSString *why) {
-                for (NSDictionary *g in TRMuxedFormats(j)) if ([[g[@"itag"] description] isEqualToString:itag]) { fresh = [g[@"url"] copy]; break; }
+                for (NSDictionary *g in TRMuxedFormats(j)) if ([[g[@"itag"] description] isEqualToString:itag] && [g[@"url"] length]) { @synchronized (box) { [box addObject:g[@"url"]]; } break; }
                 dispatch_semaphore_signal(sem);
+                dispatch_release(sem); [box release];
             });
             dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC));
             dispatch_release(sem);
-            return [fresh autorelease];
+            NSString *fresh = nil;
+            @synchronized (box) { fresh = [box count] ? [[[box firstObject] retain] autorelease] : nil; }
+            [box release];
+            return fresh;
         };
         NSString *local = TRProxyStream(url, ua, [f[@"contentLength"] longLongValue],
                                         [NSString stringWithFormat:@"%@/itag%@", videoID, itag], refresh);
@@ -812,7 +818,17 @@ static NSDictionary *TRMuxedEntry(NSDictionary *v, NSDictionary *a, NSString *ur
         NSString *rest = [v[@"mimeType"] substringFromIndex:cr.location];
         avc = [[[[rest componentsSeparatedByString:@"\""] objectAtIndex:0] componentsSeparatedByString:@","] objectAtIndex:0];
     }
-    return @{ @"url": url, @"itag": @(h >= 1080 ? 37 : (h >= 720 ? 22 : (h >= 480 ? 59 : (h >= 240 ? 36 : 17)))),
+    // the apps drop a stream whose codecs string names an H.264 level above 4.0 (the 60 fps 720p / 1080p streams, itags 298 / 299:
+    // avc1.64002A ...), so those qualities were missing from the menu; name level 4.0 at most (the stream itself plays the same)
+    if ([avc length] == 11 && [avc hasPrefix:@"avc1."]) {
+        unsigned lvl = 0; [[NSScanner scannerWithString:[avc substringFromIndex:9]] scanHexInt:&lvl];
+        if (lvl > 0x28) avc = [[avc substringToIndex:9] stringByAppendingString:@"28"];
+    }
+    // 10.x names a stream's quality from its itag (-[MLStream init...] table: 17/91 144p, 36/92 240p, 18/93 360p, 62/94 480p,
+    // 22/95 720p, 96 1080p); 37 and 59 are not in it, so those entries were left out of the quality menu
+    int itag = majorVersion() == 10 ? (h >= 1080 ? 96 : (h >= 720 ? 22 : (h >= 480 ? 94 : (h >= 360 ? 93 : (h >= 240 ? 92 : 91)))))
+                                    : (h >= 1080 ? 37 : (h >= 720 ? 22 : (h >= 480 ? 59 : (h >= 240 ? 36 : 17))));
+    return @{ @"url": url, @"itag": @(itag),
               @"mimeType": [NSString stringWithFormat:@"video/mp4; codecs=\"%@, mp4a.40.2\"", avc],
               @"width": v[@"width"] ?: @0, @"height": @(h),
               @"bitrate": @([v[@"bitrate"] intValue] + [a[@"bitrate"] intValue]),
@@ -829,7 +845,8 @@ static NSArray *TRMuxedHDEx(NSString *videoID, NSDictionary *primary, NSString *
         NSArray *vs = TRAdaptiveVideo(primary), *as = TRAdaptiveAudio(primary);
         NSMutableArray *cands = [NSMutableArray array];
         NSMutableSet *seen = [NSMutableSet set];
-        for (NSDictionary *f in vs) { if ([f[@"height"] intValue] >= 480 && ![seen containsObject:f[@"height"]]) { [seen addObject:f[@"height"]]; [cands addObject:f]; } }
+        int minH = majorVersion() == 10 ? 144 : 480; // 10.x: every quality in the menu (its own muxed 360p may be missing)
+        for (NSDictionary *f in vs) { if ([f[@"height"] intValue] >= minH && ![seen containsObject:f[@"height"]]) { [seen addObject:f[@"height"]]; [cands addObject:f]; } }
         if (![cands count] || ![as count]) { NSLog(@"[TubeReplacer] mux: no HD adaptive streams for %@ (video %lu, audio %lu)", videoID, (unsigned long)[vs count], (unsigned long)[as count]); return nil; }
         NSString *ua = mediaUA ?: [YoutubeClientType androidClient].useragent;
         NSString *pot = nil;
@@ -854,7 +871,7 @@ static NSArray *TRMuxedHDEx(NSString *videoID, NSDictionary *primary, NSString *
             if (!r) { NSLog(@"[TubeReplacer] mux: %dp failed for %@: %@", [v[@"height"] intValue], videoID, why); continue; }
             NSLog(@"[TubeReplacer] mux: %dp ready for %@ (%@ bytes%@)", [v[@"height"] intValue], videoID, r[@"length"], pot ? @", with PO token" : @"");
             NSMutableArray *out = [NSMutableArray arrayWithObject:TRMuxedEntry(v, a, r[@"url"], [r[@"length"] longLongValue])];
-            for (NSUInteger j = i + 1; j < [cands count] && [out count] < 3; j++) {
+            for (NSUInteger j = i + 1; j < [cands count] && [out count] < (majorVersion() == 10 ? 6 : 3); j++) {
                 NSDictionary *v2 = TRWithPot(cands[j], pot);
                 NSString *lazy = TRMuxLazyURL(v2, a, ua);
                 long long est = [cands[j][@"contentLength"] longLongValue] + [as[0][@"contentLength"] longLongValue];
@@ -1043,8 +1060,13 @@ static NSArray *TRVisionOSHD(NSString *videoID) {
                     // stays on the picked one (with the whole set it dropped to a lower one while the first pieces were converted)
                     NSMutableArray *out = [NSMutableArray array];
                     NSString *base = [master substringToIndex:[master rangeOfString:@"/" options:NSBackwardsSearch].location]; // (stringByDeletingLastPathComponent turns http:// into http:/)
-                    for (NSUInteger n = 0; n < [okIdx count]; n++)
-                        [out addObject:TRMuxedEntry(pick[[okIdx[n] unsignedIntegerValue]], as[0], [NSString stringWithFormat:@"%@/v%lu.m3u8", base, (unsigned long)n], 0)];
+                    NSMutableArray *lst = [NSMutableArray array];
+                    for (NSUInteger n = 0; n < [okIdx count]; n++) {
+                        NSDictionary *pf = pick[[okIdx[n] unsignedIntegerValue]];
+                        [out addObject:TRMuxedEntry(pf, as[0], [NSString stringWithFormat:@"%@/v%lu.m3u8", base, (unsigned long)n], 0)];
+                        [lst addObject:[NSString stringWithFormat:@"v%lu=%@p itag %@", (unsigned long)n, pf[@"height"], pf[@"itag"]]];
+                    }
+                    NSLog(@"[TubeReplacer] HD visionOS: qualities %@", [lst componentsJoinedByString:@", "]);
                     return out;
                 }
             }
@@ -1195,6 +1217,7 @@ void TRFetchHDFormatsJSON(NSString *videoID, NSDictionary *primary, void (^done)
     });
 }
 
+NSArray *TRTXCaptionTracks(NSString *videoID);
 static id TRMakePlayerResponse(NSString *videoID, NSDictionary *json, NSURL *overrideStream, NSDictionary *hdJSON) {
     id response = TRPBBuilder(@"YTIPlayerResponse");
     if (!response) return nil;
@@ -1231,7 +1254,7 @@ static id TRMakePlayerResponse(NSString *videoID, NSDictionary *json, NSURL *ove
     }
     BOOL muxApplied = NO;
     NSArray *mfs = [hdJSON[@"muxedFormats"] isKindOfClass:[NSArray class]] ? hdJSON[@"muxedFormats"] : nil;
-    if ([mfs count] && [formats count]) {
+    if ([mfs count]) { // also when YouTube gave no muxed 360p (the bot-check fallback clients): the HD stream is then the only one
         NSUInteger at = 0;
         for (NSDictionary *mf in mfs) {
             id fs = TRMakeFormatStream(mf[@"url"], mf[@"mimeType"], [mf[@"itag"] intValue], [mf[@"bitrate"] intValue], [mf[@"width"] intValue],
@@ -1273,6 +1296,7 @@ static id TRMakePlayerResponse(NSString *videoID, NSDictionary *json, NSURL *ove
     // captions: remember the tracks (captions.x answers the app's track-list request from
     // this) and advertise captions so the subtitles button appears.
     NSArray *captionTracks = [TRJSONUtils arrayFromJSON:json keyPath:@"captions.playerCaptionsTracklistRenderer.captionTracks"];
+    if (![captionTracks count] && ![NSThread isMainThread]) captionTracks = TRTXCaptionTracks(videoID); // bot-check answers have none
     TRCacheCaptionTracks(videoID, captionTracks);
     if (TRHasCaptionTracks(videoID)) {
         id renderer = TRPBBuilder(@"YTIPlayerCaptionsRenderer");
@@ -1343,7 +1367,9 @@ static id TRMakePlayerResponse(NSString *videoID, NSDictionary *json, NSURL *ove
             done(json, failure);
         });
     } else {
-        TRFetchPlayer(videoID, TRClientsForPreference(type), 0, nil, done);
+        // the same fetch as the video page (more clients, retries, signed-in retry, bot-check fallback): with only the
+        // preferred clients every request hit "Sign in to confirm you're not a bot" and 2.2.0 played nothing
+        TRFetchPlayerJSON(videoID, done);
     }
 }
 

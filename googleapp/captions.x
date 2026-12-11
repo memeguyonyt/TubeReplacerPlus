@@ -32,6 +32,9 @@ static NSString *TRCaptionProtoURL(NSString *videoID, NSString *lang, NSString *
     return [NSString stringWithFormat:@"http://%@/c?v=%@&l=%@&u=%@", kTRCaptionHost, TRPercent(videoID ?: @""), TRPercent(lang ?: @""), TRPercent(orig ?: @"")];
 }
 
+// for the translator (1.x - 2.1: the tracks ride on the YTVideo, fetched through the app's own subtitles request)
+NSString *TRCaptionProxyURLString(NSString *videoID, NSString *lang, NSString *orig) { return TRCaptionProtoURL(videoID, lang, orig); }
+
 #pragma mark - Cache of caption tracks per video
 
 static NSMutableDictionary *TRCaptionCache(void) {

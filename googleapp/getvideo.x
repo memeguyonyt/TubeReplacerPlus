@@ -104,7 +104,7 @@ extern void TRFetchHDFormatsJSON(NSString *videoID, NSDictionary *primary, void 
                         NSError *err = [NSError errorWithDomain:@"TubeReplacer" code:100 userInfo:@{ NSLocalizedDescriptionKey: failure ?: @"Unable to load this video." }];
                         ((void (*)(id, SEL, id, id))objc_msgSend)(service, NSSelectorFromString(@"performErrorBlock:error:"), errorCopy, err);
                     }
-                } @catch (NSException *e) { NSLog(@"[TubeReplacer] video %@: delivery threw %@", vid, e); }
+                } @catch (NSException *e) { NSLog(@"[TubeReplacer] video %@: delivery threw %@\n%@", vid, e, [e callStackSymbols]); }
                 [responseCopy release]; [errorCopy release]; [service release]; [parser release]; [vid release];
             });
            });

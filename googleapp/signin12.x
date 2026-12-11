@@ -866,6 +866,8 @@ static NSString *TRSapisidHash(NSString *sapisid, NSString *origin) {
 }
 %end
 
+static BOOL gTRSignInURLStarted = NO; static NSTimeInterval gTRSignInURLStartedAt = 0;
+static NSURL *TRWebLoginURL(void) { return [NSURL URLWithString:@"https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https://m.youtube.com/ytscframe&app=m&hl=en&next=%2F&hl=en&flowName=WebLiteSignIn"]; }
 @interface NSObject (TRIface)
 - (id)signInContext;
 - (id)signInCallback;
@@ -878,16 +880,43 @@ static NSString *TRSapisidHash(NSString *sapisid, NSString *origin) {
     NSLog(@"[TubeReplacer] signin12: willBeginSignIn done; context callback=%@", [[(id)self signInContext] signInCallback]);
 }
 -(void)service:(id)svc startSignInWithAuthAdvice:(id)advice callback:(id)cb {
+    gTRSignInURLStarted = YES;
     NSLog(@"[TubeReplacer] signin12: startSignInWithAuthAdvice(callback) code=%@ uri=%@", [advice valueForKey:@"adviceCode"], [advice valueForKey:@"URI"]);
     %orig;
 }
 -(void)service:(id)svc startSignInWithAuthAdvice:(id)advice {
+    gTRSignInURLStarted = YES;
     NSLog(@"[TubeReplacer] signin12: startSignInWithAuthAdvice context=%@ callback=%@ code=%@", [(id)self signInContext], [[(id)self signInContext] signInCallback], [advice valueForKey:@"adviceCode"]);
     %orig;
 }
 -(id)signInViewControllerWithService:(id)svc completionHandler:(id)h {
     NSLog(@"[TubeReplacer] signin12: creating sign-in view controller handler=%@", h);
-    return %orig;
+    id vc = %orig;
+    // YouTube Music 1.10: the page only starts loading once the service hands the interface a sign-in URL
+    // (service:startSignInWithURL:), which needs an answer from the dead sign-in server: nothing ever loads (white screen).
+    // If no URL has come shortly after the screen is made, start it with the YouTube web login ourselves.
+    SEL st = @selector(service:startSignInWithURL:);
+    if ([self respondsToSelector:st] && [[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.google.ios.youtubemusic"]) {
+        // the service may already have handed over the URL a moment ago (it does so before the screen is made): only start
+        // the web login when nothing started in the last few seconds, a second start reloads the page under the person
+        // (2.0.569 skipped it when the service had started a moment earlier, but that start comes before this screen exists and
+        // loads nothing: start again once the screen is made, as 2.0.561 did, which loaded the page)
+        gTRSignInURLStarted = NO;
+        id me = [self retain], sv = [svc retain];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!gTRSignInURLStarted) {
+                NSLog(@"[TubeReplacer] signin12: no sign-in URL from the service, starting the web login");
+                @try { ((void (*)(id, SEL, id, id))objc_msgSend)(me, st, sv, TRWebLoginURL()); } @catch (NSException *e) { NSLog(@"[TubeReplacer] signin12: start threw %@", e); }
+            }
+            [me release]; [sv release];
+        });
+    }
+    return vc;
+}
+-(void)service:(id)svc startSignInWithURL:(NSURL *)u {
+    gTRSignInURLStarted = YES; gTRSignInURLStartedAt = [NSDate timeIntervalSinceReferenceDate];
+    NSLog(@"[TubeReplacer] signin12: startSignInWithURL %@ -> web login", u);
+    %orig(svc, TRWebLoginURL());
 }
 %end
 
@@ -904,6 +933,11 @@ static NSString *TRSapisidHash(NSString *sapisid, NSString *origin) {
 // UIWebView of 12.x / 13.02 (shared cookie jar), which the app still has: ask for that one.
 %hook SSOConfiguration
 -(BOOL)enableWebKit { return NO; }
+// YouTube Music 1.10: its "fast setup" sign-in screen (SSOFastSetupSignInViewController) answers the web view's load requests itself,
+// so the YouTube web login, the account selector page and the sign-in polyfills never reach it and the page spins forever.
+// The plain SSOSignInViewController (what YouTube 12.x / 13.x show, and what works there) is used instead.
+-(BOOL)enableFastSetup { if (%orig) NSLog(@"[TubeReplacer] signin12: fast setup sign-in screen off (plain sign-in screen)"); return NO; }
+-(void)setEnableFastSetup:(BOOL)on { %orig(NO); }
 %end
 
 // The UIWebView sign-in page crashes on iOS 16/17 when a text field is focused: UIWebDocumentView -interactionAssistant creates the

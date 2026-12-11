@@ -20,6 +20,7 @@ TubeReplacerGoogle_FILES = ios4polyfill.m polyfill.x \
 	settingsdump.x \
 	apiaryauth.x \
 	signin.x \
+	musicsignin.x \
 	signin12.x \
 	channelheader.x \
 	signin11.x \

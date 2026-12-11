@@ -1063,6 +1063,7 @@ static NSObject<TRHTTPResponse> *TRHLSResponse(NSString *path) {
     if ([file hasPrefix:@"v"] && [file hasSuffix:@".m3u8"]) {
         NSUInteger vi = (NSUInteger)[[file substringWithRange:NSMakeRange(1, [file length] - 6)] integerValue];
         if (vi >= [set->videos count]) return nil;
+        { TRHLSTrack *pv = set->videos[vi]; NSLog(@"[TubeReplacer] remux: the player asked for %@ = %ldx%ld (%@)", file, (long)pv->width, (long)pv->height, pv->codecs); }
         return [[[TRMuxTextResponse alloc] initWithText:TRHLSMediaPlaylist(set->videos[vi], [NSString stringWithFormat:@"v%lu_", (unsigned long)vi]) mime:@"application/vnd.apple.mpegurl"] autorelease];
     }
     if ([file hasSuffix:@".ts"] && [file hasPrefix:@"v"]) {

@@ -1455,5 +1455,68 @@ done:
         NSString *js5 = [NSString stringWithContentsOfFile:@"/Library/Application Support/TubeReplacer/ios5signin_inject.js" encoding:NSUTF8StringEncoding error:nil];
         if (js5) [webView stringByEvaluatingJavaScriptFromString:js5];
     }
+    NSLog(@"[TubeReplacer] sign-in page: loading %@", [[[webView request] URL] absoluteString]);
+}
+- (void)webViewDidFinishLoad:(UIWebView *)webView {
+    %orig;
+    @try {
+        NSString *t = [webView stringByEvaluatingJavaScriptFromString:@"document.title + ' | ' + (document.body ? document.body.innerText.substring(0, 160).replace(/\\s+/g, ' ') : '')"];
+        NSLog(@"[TubeReplacer] sign-in page: finished %@ -> %@", [[[webView request] URL] absoluteString], t ?: @"-");
+    } @catch (NSException *e) {}
+}
+- (void)webView:(UIWebView *)webView didFailLoadWithError:(NSError *)error {
+    NSLog(@"[TubeReplacer] sign-in page: failed %@ (%@)", [[[webView request] URL] absoluteString], error);
+    %orig;
 }
 %end
+
+// Sign-in screens other than GTMOAuth2's (e.g. YouTube Music 1.10's SSOFastSetupSignInViewController) use their own UIWebView:
+// Google's current sign-in page needs the same polyfills there, or it spins forever on old WebKit. UIWebView's own frame-load
+// callbacks see every page, whoever the delegate is; also log each sign-in page load so a stuck page shows where it stopped.
+static BOOL TRIsGoogleSignInURL(NSURL *u) {
+    NSString *h = [[u host] lowercaseString];
+    return [h hasSuffix:@"accounts.google.com"] || [h hasSuffix:@"accounts.youtube.com"] || ([h hasSuffix:@"google.com"] && [[u path] hasPrefix:@"/signin"]);
+}
+static void TRInjectSignInPolyfills(UIWebView *wv, NSString *why) {
+    static NSString *js = nil, *js5 = nil; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        js = [[NSString stringWithContentsOfFile:@"/Library/Application Support/TubeReplacer/signin_inject.js" encoding:NSUTF8StringEncoding error:nil] retain];
+        js5 = [[NSString stringWithContentsOfFile:@"/Library/Application Support/TubeReplacer/ios5signin_inject.js" encoding:NSUTF8StringEncoding error:nil] retain];
+    });
+    if (js) [wv stringByEvaluatingJavaScriptFromString:js];
+    // the extra ES5/ES6 polyfills: needed by iOS 4 - 6, and by iOS 7 - 9 WebKit for today's sign-in scripts
+    if (js5 && [[[UIDevice currentDevice] systemVersion] floatValue] < 10.0) [wv stringByEvaluatingJavaScriptFromString:js5];
+    NSLog(@"[TubeReplacer] sign-in page: polyfills injected (%@, %@)", why, js ? @"ok" : @"inject file missing");
+}
+%group SignInWebViews
+%hook UIWebView
+- (void)webView:(id)view didCommitLoadForFrame:(id)frame {
+    %orig;
+    @try {
+        NSURL *u = [[self request] URL];
+        if (TRIsGoogleSignInURL(u)) { NSLog(@"[TubeReplacer] sign-in page: loading %@%@", [u host], [u path]); TRInjectSignInPolyfills((UIWebView *)self, @"commit"); }
+    } @catch (NSException *e) {}
+}
+- (void)webView:(id)view didFinishLoadForFrame:(id)frame {
+    %orig;
+    @try {
+        NSURL *u = [[self request] URL];
+        if (TRIsGoogleSignInURL(u)) {
+            NSString *t = [(UIWebView *)self stringByEvaluatingJavaScriptFromString:@"document.title + ' | ' + (document.body ? document.body.innerText.substring(0, 120).replace(/\\s+/g, ' ') : '')"];
+            NSLog(@"[TubeReplacer] sign-in page: finished %@%@ -> %@", [u host], [u path], t ?: @"-");
+        }
+    } @catch (NSException *e) {}
+}
+- (void)webView:(id)view didFailLoadWithError:(NSError *)error forFrame:(id)frame {
+    %orig;
+    @try { NSURL *u = [[self request] URL]; if (TRIsGoogleSignInURL(u)) NSLog(@"[TubeReplacer] sign-in page: failed %@%@ (%@)", [u host], [u path], error); } @catch (NSException *e) {}
+}
+%end
+%end
+%ctor {
+    %init; // the file's ungrouped hooks (initialized implicitly before this %ctor existed)
+    Class wv = NSClassFromString(@"UIWebView");
+    if ([wv instancesRespondToSelector:@selector(webView:didCommitLoadForFrame:)] && [wv instancesRespondToSelector:@selector(webView:didFinishLoadForFrame:)]
+        && [wv instancesRespondToSelector:@selector(webView:didFailLoadWithError:forFrame:)]) { %init(SignInWebViews); }
+}
+

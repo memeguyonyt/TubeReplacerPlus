@@ -1,3 +1,4 @@
+#import <objc/runtime.h>
 // channels.x
 // TubeReplacer
 //
@@ -131,11 +132,53 @@ static BOOL TRIs2xApp(void) { NSString *v = version(); return [v hasPrefix:@"2.0
         UIImage *img = [d length] ? [UIImage imageWithData:d] : nil;
         NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)resp statusCode] : 0;
         NSLog(@"[TubeReplacer] channel banner image: http=%ld %lu bytes %@ err=%@", (long)code, (unsigned long)[d length], img ? NSStringFromCGSize(img.size) : @"(not an image)", err);
+        // the 2.x header draws the banner at about 3.64:1 and stretches whatever it gets: hand it a centre crop of that shape
+        // (a full 16:9 banner: its centre safe area, 1546x423 of 2560x1440)
+        if (img && img.size.width > 0 && img.size.height > 0) @try {
+            CGFloat W = img.size.width * img.scale, H = img.size.height * img.scale, want = 640.0 / 176.0;
+            CGRect cr;
+            if (W / H < 2.5) { CGFloat cw = W * 1546.0 / 2560.0, ch = H * 423.0 / 1440.0; cr = CGRectMake((W - cw) / 2, (H - ch) / 2, cw, ch); }
+            else if (W / H > want) { CGFloat cw = H * want; cr = CGRectMake((W - cw) / 2, 0, cw, H); }
+            else { CGFloat ch = W / want; cr = CGRectMake(0, (H - ch) / 2, W, ch); }
+            CGImageRef ci = CGImageCreateWithImageInRect(img.CGImage, CGRectIntegral(cr));
+            if (ci) { UIImage *c2 = [UIImage imageWithCGImage:ci scale:img.scale orientation:img.imageOrientation]; CGImageRelease(ci);
+                NSLog(@"[TubeReplacer] channel banner image: cropped %@ -> %@", NSStringFromCGSize(img.size), NSStringFromCGSize(c2.size)); img = c2; }
+        } @catch (NSException *e) {}
         if (img && rb) rb(img, NO);
         else if (eb) eb(err ?: [NSError errorWithDomain:@"TubeReplacer" code:code userInfo:nil]);
     }];
 }
 %end
+
+#pragma mark - 2.x video cell action (three dots) button
+
+// 2.x: the ⋮ button on video cells is a small image button that the metadata view and the cell's own tap mostly win over.
+// Any touch within 22 pt of the button goes to the button.
+static UIView *TRActionButtonHit(UIView *cell, CGPoint p, UIEvent *ev) {
+    @try {
+        Ivar iv = class_getInstanceVariable([cell class], "_actionButton");
+        UIButton *b = iv ? object_getIvar(cell, iv) : nil;
+        if (![b isKindOfClass:[UIButton class]] || b.hidden || b.alpha < 0.05 || !b.userInteractionEnabled || !b.window) return nil;
+        CGRect r = CGRectInset([b convertRect:b.bounds toView:cell], -22, -22);
+        if (CGRectContainsPoint(r, p)) return b;
+    } @catch (NSException *e) {}
+    return nil;
+}
+%group ActionButton2x
+%hook YTBaseVideoCell
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)ev { if (TRIs2xApp()) { UIView *b = TRActionButtonHit((UIView *)self, p, ev); if (b) return b; } return %orig; }
+%end
+%hook YTBaseCompactVideoCell
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)ev { if (TRIs2xApp()) { UIView *b = TRActionButtonHit((UIView *)self, p, ev); if (b) return b; } return %orig; }
+%end
+%hook YTBaseVideoCollectionViewCell
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)ev { if (TRIs2xApp()) { UIView *b = TRActionButtonHit((UIView *)self, p, ev); if (b) return b; } return %orig; }
+%end
+%end
+%ctor {
+    %init; // the file's ungrouped hooks
+    if (TRIs2xApp() && NSClassFromString(@"YTBaseVideoCell") && NSClassFromString(@"YTBaseCompactVideoCell") && NSClassFromString(@"YTBaseVideoCollectionViewCell")) { %init(ActionButton2x); }
+}
 
 #pragma mark - Channel Parsing
 

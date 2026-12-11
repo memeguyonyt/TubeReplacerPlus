@@ -16,6 +16,8 @@
 
 // The vanilla (<= 2.2.0) /next and comments hooks expect the bare video ID here; 2.3.x builds a
 // GTMURLBuilder from it and needs an NSURL.
+extern NSString *TRCaptionProxyURLString(NSString *videoID, NSString *lang, NSString *orig); // captions.x
+extern NSArray *TRTXCaptionTracks(NSString *videoID); // playerservice.x
 static id TRRelatedRef(NSString *videoId) {
     // 2.0.0 plays only with the original NSURL refs; 2.1.x / 2.2.x take the bare id
     if (legacyScreensAvailable() && ![version() isEqualToString:@"2.0.0"]) return videoId;
@@ -138,12 +140,16 @@ static id TRRelatedRef(NSString *videoId) {
             BOOL localHD = [[hlsU host] isEqualToString:@"127.0.0.1"] || [[hlsU host] isEqualToString:@"localhost"];
             if (localHD) {
                 id stream = nil;
+                // the local HD stream is either an HLS playlist or one merged MP4 file (/m/....mp4): an MP4 announced as HLS
+                // is refused by the player ("no stream"), so it goes in as a plain MP4 stream
+                BOOL mp4 = [[[hlsU path] lowercaseString] hasSuffix:@".mp4"];
+                int fmt = mp4 ? 1 : 4;
                 if ([version() isEqualToString:@"1.3.0"] || [version() isEqualToString:@"1.2.1"]) {
-                    stream = [NSClassFromString(@"YTStream") streamWithURL:hlsU format:4 encrypted:NO precached:NO];
+                    stream = [NSClassFromString(@"YTStream") streamWithURL:hlsU format:fmt encrypted:NO precached:NO];
                 } else if (isVersion2x()) {
-                    stream = [NSClassFromString(@"YTStream") streamWithURL:hlsU MIMEType:@"hls" format:4];
+                    stream = [NSClassFromString(@"YTStream") streamWithURL:hlsU MIMEType:(mp4 ? @"video/mp4" : @"hls") format:fmt];
                 } else {
-                    stream = [NSClassFromString(@"YTStream") streamWithURL:hlsU format:4 encrypted:NO];
+                    stream = [NSClassFromString(@"YTStream") streamWithURL:hlsU format:fmt encrypted:NO];
                 }
                 if (stream) [ytStreams addObject:stream];
                 NSLog(@"[TubeReplacer] HD stream for the old player: %@", hlsStreamURL);
@@ -427,6 +433,9 @@ static id TRRelatedRef(NSString *videoId) {
     // subtitles
     NSMutableArray *subtitleTracks = [NSMutableArray array];
     NSArray *subtitleTracksUnparsed = [TRJSONUtils arrayFromJSON:json keyPath:@"captions.playerCaptionsTracklistRenderer.captionTracks"];
+    // the player answers that get past the bot check often carry no caption list: ask the clients that do
+    if (![subtitleTracksUnparsed count] && [videoId length] && ![NSThread isMainThread]) subtitleTracksUnparsed = TRTXCaptionTracks(videoId);
+    NSLog(@"[TubeReplacer] captions for %@: %lu track(s)", videoId, (unsigned long)[subtitleTracksUnparsed count]);
     if (subtitleTracksUnparsed) {
         for (NSDictionary *track in subtitleTracksUnparsed) {
             @try {
@@ -438,9 +447,9 @@ static id TRRelatedRef(NSString *videoId) {
                 if (subtitleText == nil)
                     subtitleText = track[@"name"][@"simpleText"];
                 NSString *lang = track[@"languageCode"];
-                NSURL *trackURL = [subtitleURL length] ? [NSURL URLWithString:subtitleURL] : nil;
-                if (!trackURL && [subtitleURL length])
-                    trackURL = [NSURL URLWithString:[subtitleURL stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding]];
+                // the signed timedtext links need a proof-of-origin token these apps can't make: point the track at the tweak's
+                // caption host (captions.x), which answers with the transcript as "format 3" XML (or the file when it works)
+                NSURL *trackURL = ([subtitleURL length] && [lang length]) ? [NSURL URLWithString:TRCaptionProxyURLString(videoId, lang, subtitleURL)] : nil;
                 if (![lang length] || ![subtitleText length] || !trackURL) {
                     NSLog(@"[TubeReplacer] skipping caption track (lang=%@ name=%@ url=%@)", lang, subtitleText, subtitleURL);
                     continue;
@@ -787,11 +796,29 @@ static id TRRelatedRef(NSString *videoId) {
     // Uploader display name
     NSString *uploaderName = [TRJSONUtils stringFromJSON:videoData keyPath:@"shortBylineText.runs[0].text"];
     if ([dataType isEqualToString:@"lockupViewModel"]) {
-        uploaderName = [TRJSONUtils stringFromJSON:videoData keyPath:@"metadata.lockupMetadataViewModel.metadata.contentMetadataViewModel.metadataRows[0].metadataParts[0].text.content"];
+        // On a channel's own tabs the first metadata part is the view count, not the channel: take the first part that is
+        // neither views nor an age, else the page's channel name below
+        uploaderName = nil;
+        NSArray *rows = [TRJSONUtils arrayFromJSON:videoData keyPath:@"metadata.lockupMetadataViewModel.metadata.contentMetadataViewModel.metadataRows"];
+        for (id row in ([rows isKindOfClass:[NSArray class]] ? rows : @[])) {
+            id parts = [row isKindOfClass:[NSDictionary class]] ? row[@"metadataParts"] : nil;
+            for (id part in ([parts isKindOfClass:[NSArray class]] ? parts : @[])) {
+                id tx = [part isKindOfClass:[NSDictionary class]] ? part[@"text"] : nil;
+                NSString *t = [tx isKindOfClass:[NSDictionary class]] ? tx[@"content"] : nil;
+                if (![t isKindOfClass:[NSString class]] || ![t length]) continue;
+                NSString *lt = [t lowercaseString];
+                if ([lt rangeOfString:@"view"].location != NSNotFound || [lt rangeOfString:@" ago"].location != NSNotFound || [lt rangeOfString:@"watching"].location != NSNotFound
+                    || [lt hasPrefix:@"streamed"] || [lt hasPrefix:@"premiere"] || [lt hasPrefix:@"scheduled"]) continue;
+                uploaderName = t; break;
+            }
+            if (uploaderName) break;
+        }
     }
-    if (!uploaderName && context) {
+    if (![uploaderName length] && context) {
         // For channel videos, get from page header
         uploaderName = [TRJSONUtils stringFromJSON:context keyPath:@"header.pageHeaderRenderer.pageTitle"];
+        if (![uploaderName length]) uploaderName = [TRJSONUtils stringFromJSON:context keyPath:@"metadata.channelMetadataRenderer.title"];
+        if (![uploaderName length]) uploaderName = [TRJSONUtils stringFromJSON:context keyPath:@"header.c4TabbedHeaderRenderer.title"];
     }
     if (!uploaderName) uploaderName = @"";
     
@@ -803,6 +830,10 @@ static id TRRelatedRef(NSString *videoId) {
     } else {
         channelId = [TRJSONUtils stringFromJSON:videoData 
                         keyPath:@"shortBylineText.runs[0].navigationEndpoint.browseEndpoint.browseId"];
+    }
+    if (![channelId length] && context) { // a channel's own tabs: the page's channel (a missing id crashed taps on the channel name)
+        channelId = [TRJSONUtils stringFromJSON:context keyPath:@"metadata.channelMetadataRenderer.externalId"];
+        if (![channelId length]) channelId = [TRJSONUtils stringFromJSON:context keyPath:@"header.c4TabbedHeaderRenderer.channelId"];
     }
 
     NSString *channelThumbnail = nil;
@@ -1384,18 +1415,56 @@ static id TRRelatedRef(NSString *videoId) {
                 NSString *ds = [TRJSONUtils stringFromJSON:nx keyPath:@"microformat.microformatDataRenderer.uploadDate"] ?: [TRJSONUtils stringFromJSON:nx keyPath:@"microformat.microformatDataRenderer.publishDate"];
                 NSDate *dt = ds ? [TRJSONUtils dateFromRFC3339:ds] : nil;
                 if (!dt && [ds length] >= 10) dt = [TRJSONUtils dateFromRFC3339:[[ds substringToIndex:10] stringByAppendingString:@"T00:00:00Z"]];
+                if (!dt) {
+                    // the player answers that get past the bot check have no microformat, and /next has none either: use the
+                    // watch page's date line ("Dec 3, 2026", "Premiered Dec 3, 2026", "Streamed live on ...") or its "3 days ago"
+                    NSString *dateText = nil, *relText = nil;
+                    NSMutableArray *st = [NSMutableArray arrayWithObject:nx];
+                    while ([st count] && !dateText) {
+                        id n = [st lastObject]; [st removeLastObject];
+                        if ([n isKindOfClass:[NSArray class]]) { [st addObjectsFromArray:n]; continue; }
+                        if (![n isKindOfClass:[NSDictionary class]]) continue;
+                        for (NSString *k in @[@"dateText", @"publishDate", @"relativeDateText"]) {
+                            id v = n[k]; NSString *t = nil;
+                            if ([v isKindOfClass:[NSString class]]) t = v;
+                            else if ([v isKindOfClass:[NSDictionary class]]) {
+                                t = v[@"simpleText"] ?: v[@"content"];
+                                if (!t && [v[@"runs"] isKindOfClass:[NSArray class]]) { NSMutableString *ms = [NSMutableString string]; for (id r in v[@"runs"]) if ([r isKindOfClass:[NSDictionary class]] && [r[@"text"] isKindOfClass:[NSString class]]) [ms appendString:r[@"text"]]; t = ms; }
+                            }
+                            if (![t isKindOfClass:[NSString class]] || ![t length]) continue;
+                            if ([k isEqualToString:@"relativeDateText"] || [t rangeOfString:@" ago"].location != NSNotFound) { if (!relText) relText = t; }
+                            else if (!dateText) dateText = t;
+                        }
+                        [st addObjectsFromArray:[n allValues]];
+                    }
+                    if (dateText) {
+                        NSRegularExpression *dre = [NSRegularExpression regularExpressionWithPattern:@"([A-Z][a-z]{2,8}\\.? \\d{1,2}, \\d{4})" options:0 error:nil];
+                        NSTextCheckingResult *m = [dre firstMatchInString:dateText options:0 range:NSMakeRange(0, [dateText length])];
+                        NSString *core = m ? [[dateText substringWithRange:[m rangeAtIndex:1]] stringByReplacingOccurrencesOfString:@"." withString:@""] : nil;
+                        if (core) {
+                            NSDateFormatter *df = [[[NSDateFormatter alloc] init] autorelease];
+                            [df setLocale:[[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"] autorelease]];
+                            [df setTimeZone:[NSTimeZone timeZoneWithName:@"UTC"]];
+                            for (NSString *fmt in @[@"MMM d, yyyy", @"MMMM d, yyyy"]) { [df setDateFormat:fmt]; dt = [df dateFromString:core]; if (dt) break; }
+                        }
+                    }
+                    if (!dt && relText) dt = [TRJSONUtils dateFromTimeAgo:[relText stringByReplacingOccurrencesOfString:@"Streamed " withString:@""]];
+                    if (!dt && dateText) dt = [TRJSONUtils dateFromTimeAgo:dateText];
+                    NSLog(@"[TubeReplacer] video date from the watch page: %@ / %@ -> %@", dateText ?: @"-", relText ?: @"-", dt);
+                }
                 if (dt) { [video setValue:dt forKey:l(@"uploadedDate")]; [video setValue:dt forKey:l(@"publishedDate")]; }
             }
             NSLog(@"[TubeReplacer] video details from /next: likes=%ld date=%@", likes, [video valueForKey:l(@"uploadedDate")]);
         }
 
         double dislikeRatio = 0;
-        if (nextData[@"dislikes"]) {
-            double rawLikes = [nextData[@"dislikes"][@"rawLikes"] doubleValue];
-            double rawDislikes = [nextData[@"dislikes"][@"rawDislikes"] doubleValue];
-            dislikeRatio = rawDislikes/rawLikes;
+        if ([nextData[@"dislikes"] isKindOfClass:[NSDictionary class]]) { // Return YouTube Dislike sends null fields for some videos
+            id rl = nextData[@"dislikes"][@"rawLikes"], rd = nextData[@"dislikes"][@"rawDislikes"];
+            double rawLikes = [rl respondsToSelector:@selector(doubleValue)] ? [rl doubleValue] : 0;
+            double rawDislikes = [rd respondsToSelector:@selector(doubleValue)] ? [rd doubleValue] : 0;
+            dislikeRatio = rawLikes > 0 ? rawDislikes/rawLikes : 0;
             NSLog(@"(raw) dislikes -> %f, likes -> %f, dislikeRatio -> %f", rawDislikes, rawLikes, dislikeRatio);
-            [video setValue:nextData[@"dislikes"][@"dislikes"] forKey:l(@"dislikesCount")];
+            if ([nextData[@"dislikes"][@"dislikes"] isKindOfClass:[NSNumber class]]) [video setValue:nextData[@"dislikes"][@"dislikes"] forKey:l(@"dislikesCount")];
             // [video setValue:nextData[@"dislikes"][@"likes"] forKey:l(@"likesCount")];
             // NSLog(@"date -> %@", [TRJSONUtils dateFromISO8601:nextData[@"dislikes"][@"dateCreated"]]);
             // [video setValue:[TRJSONUtils dateFromISO8601:nextData[@"dislikes"][@"dateCreated"]] forKey:@"uploadedDate_"];

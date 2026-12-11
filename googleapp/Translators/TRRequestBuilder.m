@@ -8,6 +8,18 @@
 #import "common/Protobuf.h"
 #import "base64/NSData+Base64.h"
 
+// 2.0.0 passes a watch URL (NSURL) where the other apps pass the bare video id: take the id out of it, so the JSON and
+// protobuf writers (comments continuation, /next ...) never get an NSURL (that crashed the comments request).
+static NSString *TRVideoIdString(id v) {
+    if ([v isKindOfClass:[NSURL class]]) {
+        NSString *q = [(NSURL *)v query] ?: @"";
+        for (NSString *kv in [q componentsSeparatedByString:@"&"]) if ([kv hasPrefix:@"v="]) return [kv substringFromIndex:2];
+        return [[(NSURL *)v absoluteString] lastPathComponent];
+    }
+    if (v && ![v isKindOfClass:[NSString class]]) return [v description];
+    return v;
+}
+
 @implementation TRRequestBuilder
 
 #pragma mark - Singleton
@@ -38,8 +50,21 @@
         return nil;
     }
     
+    // 2.0.0 hands the related / comments requests a watch URL (NSURL) where the others pass the bare video id: JSON can't
+    // carry an NSURL ("Invalid type in JSON write"), which left 2.0.0 loading the video forever. Use the id from the URL.
+    id vid = body[@"videoId"];
+    if ([vid isKindOfClass:[NSURL class]]) {
+        NSString *q = [(NSURL *)vid query] ?: @"", *found = nil;
+        for (NSString *kv in [q componentsSeparatedByString:@"&"]) if ([kv hasPrefix:@"v="]) { found = [kv substringFromIndex:2]; break; }
+        if (!found) found = [[(NSURL *)vid absoluteString] lastPathComponent];
+        NSMutableDictionary *m = [[body mutableCopy] autorelease];
+        if ([found length]) m[@"videoId"] = found; else [m removeObjectForKey:@"videoId"];
+        body = m;
+    }
     NSError *error = nil;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:body options:0 error:&error];
+    NSData *data = nil;
+    @try { data = [NSJSONSerialization dataWithJSONObject:body options:0 error:&error]; }
+    @catch (NSException *e) { NSLog(@"TRRequestBuilder: JSON serialization threw: %@ (%@)", e, body); return nil; }
     
     if (error) {
         NSLog(@"TRRequestBuilder: JSON serialization failed: %@", error);
@@ -92,6 +117,7 @@
                            poToken:(NSString*)poToken
                            signatureTimestamp:(NSNumber*)signatureTimestamp
                            client:(YoutubeClientType *)client {
+    videoId = TRVideoIdString(videoId);
     
     NSMutableDictionary *body = [self baseBodyWithClient:client];
     
@@ -124,6 +150,7 @@
 
 + (NSData *)nextBodyWithVideoId:(NSString *)videoId 
                          client:(YoutubeClientType *)client {
+    videoId = TRVideoIdString(videoId);
     
     NSMutableDictionary *body = [self baseBodyWithClient:client];
     
@@ -209,6 +236,7 @@
 + (NSData *)addCommentBodyWithVideoId:(NSString *)videoId 
                           commentText:(NSString *)commentText 
                                client:(YoutubeClientType *)client {
+    videoId = TRVideoIdString(videoId);
     
     NSMutableDictionary *body = [self baseBodyWithClient:client];
     
@@ -238,6 +266,7 @@
 + (NSData *)commentsBodyWithVideoId:(NSString *)videoId 
                              sortBy:(NSString *)sortBy 
                              client:(YoutubeClientType *)client {
+    videoId = TRVideoIdString(videoId);
     
     NSMutableDictionary *body = [self baseBodyWithClient:client];
     
@@ -349,6 +378,7 @@
 
 + (NSData *)likeBodyWithVideoId:(NSString *)videoId 
                          client:(YoutubeClientType *)client {
+    videoId = TRVideoIdString(videoId);
     
     NSMutableDictionary *body = [self baseBodyWithClient:client];
     
@@ -365,6 +395,7 @@
 
 + (NSData *)unlikeBodyWithVideoId:(NSString *)videoId 
                            client:(YoutubeClientType *)client {
+    videoId = TRVideoIdString(videoId);
     
     // Same body structure as like
     return [self likeBodyWithVideoId:videoId client:client];
