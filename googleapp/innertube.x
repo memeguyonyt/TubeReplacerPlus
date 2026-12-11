@@ -1801,8 +1801,10 @@ static NSString *TRLiveChatWebParams(id p) {
     @synchronized ([NSProcessInfo processInfo]) { w = [[gTRLiveChatParams[p] retain] autorelease]; }
     return w ?: p;
 }
+static void TRNoteReplayTokens(id j);
 static void TRAddLiveChat(NSMutableDictionary *r, NSMutableDictionary *single, NSDictionary *raw) {
     NSMutableDictionary *lc = TRLiveChatFix(raw, 0);
+    if ([lc[@"isReplay"] boolValue]) { TRNoteReplayTokens(lc); TRNoteReplayTokens(raw); }
     [lc removeObjectForKey:@"showHideButton"]; // the web's "hide chat" bar: the apps draw their own
     single[@"conversationBar"] = @{ @"liveChatRenderer": lc };
     BOOL replay = [lc[@"isReplay"] boolValue];
@@ -6839,8 +6841,28 @@ static id TRLiveChatWebBody(id n, int depth) {
     }
     return m;
 }
+// 12.x has no replay request of its own: it asks live_chat/get_live_chat with the replay's continuation, which the web turns down.
+// The replay tokens are remembered (watch page and replay answers) and those requests go to get_live_chat_replay instead.
+static NSMutableSet *gTRReplayTokens = nil;
+static void TRNoteReplayTokens(id j) {
+    @try {
+        NSMutableArray *cs = [NSMutableArray array];
+        TRCollectKey(j, @"liveChatReplayContinuationData", cs, 0);
+        TRCollectKey(j, @"playerSeekContinuationData", cs, 0);
+        @synchronized ([NSNull class]) {
+            if (!gTRReplayTokens) gTRReplayTokens = [[NSMutableSet alloc] init];
+            if ([gTRReplayTokens count] > 400) [gTRReplayTokens removeAllObjects];
+            for (id c in cs) if ([c isKindOfClass:[NSDictionary class]] && [c[@"continuation"] isKindOfClass:[NSString class]]) [gTRReplayTokens addObject:c[@"continuation"]];
+        }
+    } @catch (NSException *e) {}
+}
 static void TRBridgeLiveChat(NSString *endpoint, NSDictionary *body, Class respClass, id parser, void (^completion)(id result, NSError *error)) {
     NSMutableDictionary *wb = TRLiveChatWebBody(body, 0);
+    if ([endpoint isEqualToString:@"live_chat/get_live_chat"]) {
+        BOOL rp = NO; NSString *tok = [wb[@"continuation"] isKindOfClass:[NSString class]] ? wb[@"continuation"] : nil;
+        @synchronized ([NSNull class]) { rp = tok && [gTRReplayTokens containsObject:tok]; }
+        if (rp) { endpoint = @"live_chat/get_live_chat_replay"; NSLog(@"[TubeReplacer] live chat: a replay continuation, asking get_live_chat_replay"); }
+    }
     [wb removeObjectForKey:@"context"];
     if ([endpoint isEqualToString:@"live_chat/get_live_chat"] || [endpoint isEqualToString:@"live_chat/get_live_chat_replay"]) {
         // only what the web reads: the app's client state / enums are not the web's
@@ -6861,6 +6883,14 @@ static void TRBridgeLiveChat(NSString *endpoint, NSDictionary *body, Class respC
     }
     NSLog(@"[TubeReplacer] live chat %@: %@", endpoint, [wb objectForKey:@"richMessage"] ? @"sending a message" : [[wb allKeys] componentsJoinedByString:@","]);
     TRPostInnerTube(endpoint, wb, ^(NSDictionary *lj, NSInteger lcode, NSError *le) {
+        if ([endpoint isEqualToString:@"live_chat/get_live_chat"] && (![lj isKindOfClass:[NSDictionary class]] || lcode >= 400 || !TRDig(lj, @[@"continuationContents", @"liveChatContinuation"])) && wb[@"continuation"]) {
+            // not a token we saw: maybe a replay all the same
+            NSLog(@"[TubeReplacer] live chat get_live_chat: http=%ld, trying it as a replay", (long)lcode);
+            @synchronized ([NSNull class]) { if (!gTRReplayTokens) gTRReplayTokens = [[NSMutableSet alloc] init]; [gTRReplayTokens addObject:wb[@"continuation"]]; }
+            TRBridgeLiveChat(@"live_chat/get_live_chat", body, respClass, parser, completion);
+            return;
+        }
+        if ([endpoint isEqualToString:@"live_chat/get_live_chat_replay"]) TRNoteReplayTokens(lj);
         if (![lj isKindOfClass:[NSDictionary class]] || lcode >= 400) {
             NSLog(@"[TubeReplacer] live chat %@: http=%ld err=%@ %@", endpoint, (long)lcode, le, TRDig(lj, @[@"error", @"message"]) ?: @"");
             completion(nil, le ?: TRError(330, [NSString stringWithFormat:@"Chat error %ld.", (long)lcode]));
