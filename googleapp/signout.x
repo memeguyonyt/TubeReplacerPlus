@@ -235,8 +235,20 @@ static void TRForgetNow(id ident, const char *why) {
 %hook YTInlineSignInController
 -(void)removeAccountFromDeviceForTransaction:(id)t { NSLog(@"[TubeReplacer] sign-out: removeAccountFromDeviceForTransaction"); %orig; TRSignOutEverywhere(YES); }
 %end
+// Google My Account's "Remove account from this device": the app asks Google's server to remove (revoke) the account first,
+// which fails for these accounts ("Unable to sign out / Server error") and leaves it on the device. Remove it locally instead.
 %hook ASMRemoveAccountController
--(void)removeIdentity { NSLog(@"[TubeReplacer] sign-out: ASMRemoveAccountController removeIdentity"); TRClearAccountState(); %orig; }
+-(void)removeIdentity {
+    id ident = nil, svc = nil, cb = nil;
+    @try { ident = [self valueForKey:@"_identity"]; svc = [self valueForKey:@"_service"]; cb = [self valueForKey:@"_removeAccountCallback"]; } @catch (NSException *e) {}
+    if (!ident) { NSLog(@"[TubeReplacer] sign-out: ASMRemoveAccountController removeIdentity (no identity, app's own)"); TRClearAccountState(); %orig; return; }
+    NSLog(@"[TubeReplacer] sign-out: My Account removes %@ locally (no server request)", TRIdentityLabel(ident));
+    TRRemoveIdentity(svc ?: gTRSSOService, ident);
+    TRClearAccountState();
+    TRKeychainMirrorWipe();
+    @try { if ([self respondsToSelector:@selector(hideRemoveIdentityShield)]) [self performSelector:@selector(hideRemoveIdentityShield)]; } @catch (NSException *e) {}
+    if (cb) ((void (^)(id))cb)(nil);
+}
 %end
 %hook SSOInterfaceController
 -(void)accountSelector:(id)sel removeIdentity:(id)ident callback:(id)cb { NSLog(@"[TubeReplacer] sign-out: accountSelector removeIdentity"); TRClearAccountState(); %orig; }

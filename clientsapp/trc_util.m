@@ -79,12 +79,14 @@ NSString *TRCJSONString(id obj) {
     return d ? [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] autorelease] : @"null";
 }
 
-NSString *TRCRouteURL(NSString *vid) {
+NSString *TRCRouteURLFor(NSString *vid, int height, int itag) {
     // Google style parameters: some clients read the expiry from the link (and rebuild the link from its parts)
-    NSString *u = TRStreamRouteURL(vid);
+    NSString *u = TRStreamRouteURLForHeight(vid, height);
     if (!u) return nil;
-    return [u stringByAppendingFormat:@"%@expire=%ld&ratebypass=yes&itag=18&source=youtube", [u rangeOfString:@"?"].location == NSNotFound ? @"?" : @"&", (long)[[NSDate date] timeIntervalSince1970] + 21600];
+    return [u stringByAppendingFormat:@"%@expire=%ld&ratebypass=yes&itag=%d&source=youtube", [u rangeOfString:@"?"].location == NSNotFound ? @"?" : @"&", (long)[[NSDate date] timeIntervalSince1970] + 21600, itag];
 }
+// the default link: the best quality up to 720p (a local HLS stream), the plain 360p stream when that cannot be made
+NSString *TRCRouteURL(NSString *vid) { return TRCRouteURLFor(vid, 0, 18); }
 
 NSString *TRCThumb(NSString *vid, NSString *name) { return [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/%@.jpg", vid, name ?: @"default"]; }
 

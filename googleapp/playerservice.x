@@ -357,6 +357,28 @@ static id TRMakeFormatStreamEx(NSString *url, NSString *mime, int itag, int bitr
     return TRPBBuild(b);
 }
 
+// the same with the frame rate and its quality name ("720p60"): the apps name a format "720p60" from its fps, so the 30 and
+// 60 fps streams of one quality are two entries in the quality menu
+static id TRMakeFormatStreamFL(NSString *url, NSString *mime, int itag, int bitrate, int width, int height, long long contentLength,
+                               NSString *quality, int fps, NSString *label) {
+    id b = TRPBBuilder(@"YTIFormatStream");
+    if (!b) return nil;
+    TRPBSetInt(b, @"itag", itag);
+    TRPBSetObject(b, @"url", url);
+    TRPBSetObject(b, @"mimeType", mime);
+    TRPBSetInt(b, @"bitrate", bitrate);
+    TRPBSetInt(b, @"width", width);
+    TRPBSetInt(b, @"height", height);
+    if (contentLength > 0) TRPBSetInt64(b, @"contentLength", contentLength);
+    TRPBSetObject(b, @"quality", quality);
+    // (no fps field: with it set above 30, 13.x drops the 60 fps HD formats on devices it thinks cannot play them -
+    // the menu then topped out at 480p; the name still tells the two apart)
+    (void)fps;
+    if ([label length] && [b respondsToSelector:TRPBSetter(@"qualityLabel")]) TRPBSetObject(b, @"qualityLabel", label);
+    TRPBSetBool(b, @"stereo3D", NO);
+    TRPBSetBool(b, @"rtsp", NO);
+    return TRPBBuild(b);
+}
 static id TRMakeFormatStream(NSString *url, NSString *mime, int itag, int bitrate, int width, int height,
                              long long contentLength, NSString *quality) {
     return TRMakeFormatStreamEx(url, mime, itag, bitrate, width, height, contentLength, quality, nil, nil);
@@ -388,6 +410,24 @@ static BOOL TRHasRanges(NSDictionary *f) {
 }
 
 // H.264 video-only and AAC audio-only MP4 streams with plain URLs (what the apps' DASH-era merger reads).
+// a stream's quality name as a number (1080 for "1080p60"): YouTube names it by the short side, so wide-screen
+// 1920x800 is 1080p and a vertical 1080x1920 is 1080p too (their heights, 800 / 1920, missed the quality list)
+static int TRQualityOf(NSDictionary *f) {
+    int q = 0;
+    NSString *ql = [f[@"qualityLabel"] isKindOfClass:[NSString class]] ? f[@"qualityLabel"] : nil;
+    if ([ql length]) q = [ql intValue];
+    if (q <= 0) {
+        int w = [f[@"width"] intValue], h = [f[@"height"] intValue];
+        int s = (w > 0 && h > 0) ? MIN(w, h) : h;
+        int stds[] = { 2160, 1440, 1080, 720, 480, 360, 240, 144 };
+        q = s;
+        for (int i = 0; i < 8; i++) if (s >= stds[i] * 0.85) { q = stds[i]; break; }
+    }
+    return q;
+}
+static int TRFpsOf(NSDictionary *f) { int r = [f[@"fps"] intValue]; return r > 0 ? r : 30; }
+// Settings > HD frame rate: 30 (default) or 60 - which one of a quality's two streams is used when a video has both
+static BOOL TRWants60(void) { id v = [TRPlayerPrefs() objectForKey:@"HDFrameRate"]; return [v respondsToSelector:@selector(intValue)] && [v intValue] == 60; }
 static NSArray *TRAdaptiveVideo(NSDictionary *json) {
     NSMutableArray *out = [NSMutableArray array];
     for (NSDictionary *f in ([TRJSONUtils arrayFromJSON:json keyPath:@"streamingData.adaptiveFormats"] ?: @[])) {
@@ -395,12 +435,17 @@ static NSArray *TRAdaptiveVideo(NSDictionary *json) {
         NSString *url = f[@"url"], *mime = f[@"mimeType"];
         if (![url length] || ![mime hasPrefix:@"video/mp4"] || [mime rangeOfString:@"avc1"].location == NSNotFound) continue;
         if ([mime rangeOfString:@"mp4a"].location != NSNotFound || !TRHasRanges(f)) continue;
-        int h = [f[@"height"] intValue];
-        if (h < 144 || h > MIN(1080, TRMaxHeight())) continue;
+        int q = TRQualityOf(f);
+        if (q < 144 || q > MIN(1080, TRMaxHeight())) continue;
         [out addObject:f];
     }
+    // best first; of two streams of one quality the 30 fps one first (the 60 fps ones are heavy for old devices)
     [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        return [@([b[@"height"] intValue]) compare:@([a[@"height"] intValue])];
+        int qa = TRQualityOf(a), qb = TRQualityOf(b);
+        if (qa != qb) return qa > qb ? NSOrderedAscending : NSOrderedDescending;
+        int fa = TRFpsOf(a) > 30, fb = TRFpsOf(b) > 30;
+        if (TRWants60()) { fa = !fa; fb = !fb; }
+        return fa == fb ? NSOrderedSame : (fa ? NSOrderedDescending : NSOrderedAscending);
     }];
     return out;
 }
@@ -811,7 +856,7 @@ static NSDictionary *TRWithPot(NSDictionary *f, NSString *pot) {
 }
 
 static NSDictionary *TRMuxedEntry(NSDictionary *v, NSDictionary *a, NSString *url, long long length) {
-    int h = [v[@"height"] intValue];
+    int h = TRQualityOf(v);
     NSString *avc = @"avc1.64001F";
     NSRange cr = [v[@"mimeType"] rangeOfString:@"avc1."];
     if (cr.location != NSNotFound) {
@@ -827,13 +872,13 @@ static NSDictionary *TRMuxedEntry(NSDictionary *v, NSDictionary *a, NSString *ur
     // 10.x names a stream's quality from its itag (-[MLStream init...] table: 17/91 144p, 36/92 240p, 18/93 360p, 62/94 480p,
     // 22/95 720p, 96 1080p); 37 and 59 are not in it, so those entries were left out of the quality menu
     int itag = majorVersion() == 10 ? (h >= 1080 ? 96 : (h >= 720 ? 22 : (h >= 480 ? 94 : (h >= 360 ? 93 : (h >= 240 ? 92 : 91)))))
-                                    : (h >= 1080 ? 37 : (h >= 720 ? 22 : (h >= 480 ? 59 : (h >= 240 ? 36 : 17))));
+                                    : (h >= 1080 ? 37 : (h >= 720 ? 22 : (h >= 480 ? 59 : (h >= 360 ? 18 : (h >= 240 ? 36 : 17)))));
     return @{ @"url": url, @"itag": @(itag),
               @"mimeType": [NSString stringWithFormat:@"video/mp4; codecs=\"%@, mp4a.40.2\"", avc],
-              @"width": v[@"width"] ?: @0, @"height": @(h),
+              @"width": v[@"width"] ?: @0, @"height": v[@"height"] ?: @(h),
               @"bitrate": @([v[@"bitrate"] intValue] + [a[@"bitrate"] intValue]),
-              @"contentLength": @(length), @"quality": TRQualityName(h),
-              @"qualityLabel": [NSString stringWithFormat:@"%dp", h] };
+              @"contentLength": @(length), @"quality": TRQualityName(h), @"trFps": @(TRFpsOf(v)), // (not "fps": the bridge would set the format's fps and 13.x then drops 60 fps HD)
+              @"qualityLabel": [NSString stringWithFormat:@"%dp", h] }; // plain "720p" (the frame rate is the setting's choice)
 }
 
 // Muxed HD formats (best first), or nil. The best one is built now (proving the links last past the first minute); the others are built when picked.
@@ -846,7 +891,7 @@ static NSArray *TRMuxedHDEx(NSString *videoID, NSDictionary *primary, NSString *
         NSMutableArray *cands = [NSMutableArray array];
         NSMutableSet *seen = [NSMutableSet set];
         int minH = majorVersion() == 10 ? 144 : 480; // 10.x: every quality in the menu (its own muxed 360p may be missing)
-        for (NSDictionary *f in vs) { if ([f[@"height"] intValue] >= minH && ![seen containsObject:f[@"height"]]) { [seen addObject:f[@"height"]]; [cands addObject:f]; } }
+        for (NSDictionary *f in vs) { NSNumber *q = @(TRQualityOf(f)); if ([q intValue] >= minH && ![seen containsObject:q]) { [seen addObject:q]; [cands addObject:f]; } }
         if (![cands count] || ![as count]) { NSLog(@"[TubeReplacer] mux: no HD adaptive streams for %@ (video %lu, audio %lu)", videoID, (unsigned long)[vs count], (unsigned long)[as count]); return nil; }
         NSString *ua = mediaUA ?: [YoutubeClientType androidClient].useragent;
         NSString *pot = nil;
@@ -1019,6 +1064,93 @@ NSArray *TRTXCaptionTracks(NSString *videoID) {
 
 // TubeX's way to HD (reverse engineered from TubeX 1.1.4): the visionOS client's adaptive links play to the end
 // without a PO token; the video and audio fragments (found through each stream's sidx index) are joined locally.
+// the qualities of YouTube's HLS list (H.264 only) that are not in `have` (quality*10 + 1 for 60 fps), as entries playing a
+// one-quality playlist (that variant and its audio) served on 127.0.0.1
+static NSArray *TRHLSExtraQualities(NSDictionary *j, NSMutableSet *have) {
+    NSMutableArray *out = [NSMutableArray array];
+    @try {
+        NSString *master = [TRJSONUtils stringFromJSON:j keyPath:@"streamingData.hlsManifestUrl"];
+        if (![master length]) return out;
+        NSInteger code = 0;
+        NSData *md = TRSyncGET(master, TRTXUserAgent(101), nil, &code);
+        NSString *ms = md ? [[[NSString alloc] initWithData:md encoding:NSUTF8StringEncoding] autorelease] : nil;
+        if (code != 200 || ![ms hasPrefix:@"#EXTM3U"]) { NSLog(@"[TubeReplacer] HD HLS list: http=%ld", (long)code); return out; }
+        NSURL *base = [NSURL URLWithString:master];
+        NSArray *lines = [ms componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+        NSMutableArray *media = [NSMutableArray array];
+        for (NSString *l in lines) if ([l hasPrefix:@"#EXT-X-MEDIA:"]) {
+            // the audio renditions, with absolute links
+            NSRange u = [l rangeOfString:@"URI=\""];
+            if (u.location != NSNotFound) {
+                NSUInteger st = NSMaxRange(u); NSRange e = [l rangeOfString:@"\"" options:0 range:NSMakeRange(st, [l length] - st)];
+                if (e.location != NSNotFound) {
+                    NSString *uri = [l substringWithRange:NSMakeRange(st, e.location - st)];
+                    NSString *abs = [[NSURL URLWithString:uri relativeToURL:base] absoluteString] ?: uri;
+                    l = [l stringByReplacingCharactersInRange:NSMakeRange(st, e.location - st) withString:abs];
+                }
+            }
+            [media addObject:l];
+        }
+        NSMutableDictionary *best = [NSMutableDictionary dictionary]; // key -> entry, the highest bandwidth of each
+        NSMutableArray *found = [NSMutableArray array];
+        for (NSUInteger i = 0; i + 1 < [lines count]; i++) {
+            NSString *inf = lines[i];
+            if (![inf hasPrefix:@"#EXT-X-STREAM-INF:"]) continue;
+            NSString *uri = nil;
+            for (NSUInteger k = i + 1; k < [lines count]; k++) { NSString *c = [lines[k] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]; if ([c length] && ![c hasPrefix:@"#"]) { uri = c; break; } }
+            if (![uri length]) continue;
+            NSString *(^attr)(NSString *) = ^NSString *(NSString *name) {
+                NSRange r = [inf rangeOfString:[name stringByAppendingString:@"="]];
+                if (r.location == NSNotFound) return nil;
+                NSUInteger st = NSMaxRange(r);
+                if (st < [inf length] && [inf characterAtIndex:st] == '"') { NSRange e = [inf rangeOfString:@"\"" options:0 range:NSMakeRange(st + 1, [inf length] - st - 1)]; return e.location == NSNotFound ? nil : [inf substringWithRange:NSMakeRange(st + 1, e.location - st - 1)]; }
+                NSRange e = [inf rangeOfString:@"," options:0 range:NSMakeRange(st, [inf length] - st)];
+                return [inf substringWithRange:NSMakeRange(st, (e.location == NSNotFound ? [inf length] : e.location) - st)];
+            };
+            NSString *codecs = attr(@"CODECS"), *res = attr(@"RESOLUTION");
+            if ([codecs rangeOfString:@"avc1"].location == NSNotFound || ![res length]) continue;
+            NSArray *wh = [res componentsSeparatedByString:@"x"];
+            if ([wh count] != 2) continue;
+            int w = [wh[0] intValue], h = [wh[1] intValue], fps = (int)lround([attr(@"FRAME-RATE") doubleValue]);
+            int bw = [attr(@"BANDWIDTH") intValue];
+            NSDictionary *probe = @{ @"width": @(w), @"height": @(h) };
+            int q = TRQualityOf(probe);
+            if (q != 144 && q != 240 && q != 360 && q != 480 && q != 720 && q != 1080) continue;
+            if (q > MIN(1080, TRMaxHeight())) continue;
+            NSNumber *key = @(q * 10);
+            [found addObject:[NSString stringWithFormat:@"%dp%@", q, fps > 30 ? [NSString stringWithFormat:@"%d", fps] : @""]];
+            if ([have containsObject:key]) continue;
+            if (best[key]) { // two of one quality: the frame rate the setting asks for, then the better one
+                BOOL oldOK = ([best[key][@"fps"] intValue] > 30) == TRWants60(), newOK = (fps > 30) == TRWants60();
+                if (oldOK && !newOK) continue;
+                if (oldOK == newOK && [best[key][@"bw"] intValue] >= bw) continue;
+            }
+            NSString *avc = nil;
+            for (NSString *c in [codecs componentsSeparatedByString:@","]) { NSString *t = [c stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]; if ([t hasPrefix:@"avc1"]) avc = t; }
+            NSString *absURI = [[NSURL URLWithString:uri relativeToURL:base] absoluteString] ?: uri;
+            best[key] = @{ @"bw": @(bw), @"inf": inf, @"uri": absURI, @"w": @(w), @"h": @(h), @"q": @(q), @"fps": @(fps > 0 ? fps : 30), @"avc": avc ?: @"avc1.4d401f", @"audio": attr(@"AUDIO") ?: @"" };
+        }
+        NSMutableArray *added = [NSMutableArray array];
+        for (NSNumber *key in best) {
+            NSDictionary *b = best[key];
+            NSMutableString *pl = [NSMutableString stringWithString:@"#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-INDEPENDENT-SEGMENTS\n"];
+            for (NSString *m in media) if (![b[@"audio"] length] || [m rangeOfString:[NSString stringWithFormat:@"GROUP-ID=\"%@\"", b[@"audio"]]].location != NSNotFound) [pl appendFormat:@"%@\n", m];
+            [pl appendFormat:@"%@\n%@\n", b[@"inf"], b[@"uri"]];
+            NSString *local = TRServeText(@"m3u8", @"application/vnd.apple.mpegurl", pl);
+            if (!local) continue;
+            NSDictionary *v = @{ @"width": b[@"w"], @"height": b[@"h"], @"fps": b[@"fps"], @"bitrate": b[@"bw"],
+                                 @"mimeType": [NSString stringWithFormat:@"video/mp4; codecs=\"%@\"", b[@"avc"]] };
+            NSMutableDictionary *e = [NSMutableDictionary dictionaryWithDictionary:TRMuxedEntry(v, nil, local, 0)];
+            e[@"qualityHeight"] = b[@"q"];
+            [out addObject:e];
+            [have addObject:key];
+            [added addObject:e[@"qualityLabel"]];
+        }
+        NSLog(@"[TubeReplacer] HD HLS list: %@ in H.264; added %@", [found componentsJoinedByString:@" "], [added count] ? [added componentsJoinedByString:@", "] : @"nothing");
+    } @catch (NSException *e) { NSLog(@"[TubeReplacer] HD HLS list: %@", e); }
+    return out;
+}
+static BOOL gTRHave360 = NO; // the player answer has YouTube's own muxed 360p
 static NSArray *TRVisionOSHD(NSString *videoID) {
     @try {
         NSDictionary *j = nil;
@@ -1043,11 +1175,15 @@ static NSArray *TRVisionOSHD(NSString *videoID) {
             NSArray *vs = TRAdaptiveVideo(j), *as = TRAdaptiveAudio(j);
             NSMutableArray *pick = [NSMutableArray array]; NSMutableSet *hs = [NSMutableSet set];
             // every quality from 1080p down to 144p (360p is the app's own muxed stream already)
+            // (by quality name, not height: wide-screen and vertical videos have other heights; 360p too when YouTube gave
+            // no muxed 360p of its own, which is most videos now)
+            BOOL own360 = gTRHave360;
             for (NSDictionary *f in vs) {
-                int h = [f[@"height"] intValue];
-                if (h < 144 || h == 360 || [hs containsObject:f[@"height"]]) continue;
-                if (h != 144 && h != 240 && h != 480 && h != 720 && h != 1080) continue;
-                [hs addObject:f[@"height"]]; [pick addObject:f];
+                int q = TRQualityOf(f);
+                NSNumber *key = @(q * 10); // one stream per quality: the frame rate the setting asks for when there are two
+                if (q < 144 || (q == 360 && own360) || [hs containsObject:key]) continue;
+                if (q != 144 && q != 240 && q != 360 && q != 480 && q != 720 && q != 1080) continue;
+                [hs addObject:key]; [pick addObject:f];
             }
             if ([pick count] && [as count]) {
                 NSString *why = nil;
@@ -1064,9 +1200,32 @@ static NSArray *TRVisionOSHD(NSString *videoID) {
                     for (NSUInteger n = 0; n < [okIdx count]; n++) {
                         NSDictionary *pf = pick[[okIdx[n] unsignedIntegerValue]];
                         [out addObject:TRMuxedEntry(pf, as[0], [NSString stringWithFormat:@"%@/v%lu.m3u8", base, (unsigned long)n], 0)];
-                        [lst addObject:[NSString stringWithFormat:@"v%lu=%@p itag %@", (unsigned long)n, pf[@"height"], pf[@"itag"]]];
+                        [lst addObject:[NSString stringWithFormat:@"v%lu=%dp%@ (%@x%@) itag %@", (unsigned long)n, TRQualityOf(pf), TRFpsOf(pf) > 30 ? [NSString stringWithFormat:@"%d", TRFpsOf(pf)] : @"", pf[@"width"], pf[@"height"], pf[@"itag"]]];
                     }
                     NSLog(@"[TubeReplacer] HD visionOS: qualities %@", [lst componentsJoinedByString:@", "]);
+                    { // sizes YouTube has only in codecs these devices cannot play (VP9 / AV1), to tell "not offered" from "lost"
+                        NSMutableOrderedSet *other = [NSMutableOrderedSet orderedSet];
+                        for (NSDictionary *f in [TRJSONUtils arrayFromJSON:j keyPath:@"streamingData.adaptiveFormats"] ?: @[]) {
+                            NSString *mt = [f isKindOfClass:[NSDictionary class]] ? f[@"mimeType"] : nil;
+                            if (![mt hasPrefix:@"video/"] || [mt rangeOfString:@"avc1"].location != NSNotFound) continue;
+                            NSString *codec = [mt rangeOfString:@"av01"].location != NSNotFound ? @"AV1" : ([mt rangeOfString:@"vp9"].location != NSNotFound || [mt rangeOfString:@"vp09"].location != NSNotFound ? @"VP9" : @"other");
+                            [other addObject:[NSString stringWithFormat:@"%dp %@", TRQualityOf(f), codec]];
+                        }
+                        if ([other count]) NSLog(@"[TubeReplacer] HD visionOS: not playable here (not H.264): %@", [[other array] componentsJoinedByString:@", "]);
+                    }
+                    // YouTube keeps only some sizes as H.264 separate streams for many videos (the rest are VP9 / AV1, which
+                    // these devices cannot play), but its HLS list for Apple devices has every size in H.264: the sizes the
+                    // separate streams lack come from there, each as a one-quality playlist served here
+                    if (own360) [hs addObject:@3600]; // the app's own 360p is in the list already
+                    NSArray *extra = TRHLSExtraQualities(j, hs);
+                    if ([extra count]) {
+                        [out addObjectsFromArray:extra];
+                        [out sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) {
+                            int qx = [x[@"qualityHeight"] intValue] ?: [x[@"height"] intValue], qy = [y[@"qualityHeight"] intValue] ?: [y[@"height"] intValue];
+                            if (qx != qy) return qx > qy ? NSOrderedAscending : NSOrderedDescending;
+                            return [x[@"trFps"] intValue] <= [y[@"trFps"] intValue] ? NSOrderedAscending : NSOrderedDescending;
+                        }];
+                    }
                     return out;
                 }
             }
@@ -1076,6 +1235,7 @@ static NSArray *TRVisionOSHD(NSString *videoID) {
     return nil;
 }
 static void TRFetchHD(NSString *videoID, NSDictionary *primary, void (^done)(NSDictionary *hd)) {
+    { BOOL has = NO; for (NSDictionary *f in TRMuxedFormats(primary)) if ([f[@"height"] intValue] == 360 || [[f[@"itag"] description] isEqualToString:@"18"]) has = YES; gTRHave360 = has; }
     // a minute or longer: the android HD links are refused after the first minute without a PO token, so only the
     // visionOS route is tried; when that gives nothing, 360p
     id len = [primary[@"videoDetails"] isKindOfClass:[NSDictionary class]] ? primary[@"videoDetails"][@"lengthSeconds"] : nil;
@@ -1203,7 +1363,7 @@ void TRFetchHDFormatsJSON(NSString *videoID, NSDictionary *primary, void (^done)
         NSArray *all = [[TRAdaptiveVideo(hd) arrayByAddingObjectsFromArray:TRAdaptiveAudio(hd)] copy];
         for (NSDictionary *f in all) {
             BOOL isVideo = [f[@"mimeType"] hasPrefix:@"video/"];
-            if (isVideo) { if ([heights containsObject:f[@"height"]]) continue; [heights addObject:f[@"height"]]; }
+            if (isVideo) { if ([heights containsObject:@(TRQualityOf(f))]) continue; [heights addObject:@(TRQualityOf(f))]; }
             NSMutableDictionary *m = [NSMutableDictionary dictionaryWithDictionary:f];
             for (NSString *k in @[@"initRange", @"indexRange"]) {
                 NSDictionary *r = f[k];
@@ -1257,8 +1417,8 @@ static id TRMakePlayerResponse(NSString *videoID, NSDictionary *json, NSURL *ove
     if ([mfs count]) { // also when YouTube gave no muxed 360p (the bot-check fallback clients): the HD stream is then the only one
         NSUInteger at = 0;
         for (NSDictionary *mf in mfs) {
-            id fs = TRMakeFormatStream(mf[@"url"], mf[@"mimeType"], [mf[@"itag"] intValue], [mf[@"bitrate"] intValue], [mf[@"width"] intValue],
-                                       [mf[@"height"] intValue], [mf[@"contentLength"] longLongValue], mf[@"quality"]);
+            id fs = TRMakeFormatStreamFL(mf[@"url"], mf[@"mimeType"], [mf[@"itag"] intValue], [mf[@"bitrate"] intValue], [mf[@"width"] intValue],
+                                         [mf[@"height"] intValue], [mf[@"contentLength"] longLongValue], mf[@"quality"], [mf[@"trFps"] intValue], mf[@"qualityLabel"]);
             if (fs) { [formats insertObject:fs atIndex:at++]; muxApplied = YES; }
         }
     }
@@ -1272,11 +1432,11 @@ static id TRMakePlayerResponse(NSString *videoID, NSDictionary *json, NSURL *ove
         NSMutableArray *adaptive = [NSMutableArray array];
         NSMutableSet *heights = [NSMutableSet set];
         for (NSDictionary *f in TRAdaptiveVideo(hdJSON)) {
-            if ([heights containsObject:f[@"height"]]) continue;
-            [heights addObject:f[@"height"]];
+            if ([heights containsObject:@(TRQualityOf(f))]) continue;
+            [heights addObject:@(TRQualityOf(f))];
             int h = [f[@"height"] intValue];
             id fs = TRMakeFormatStreamEx(f[@"url"], f[@"mimeType"], [f[@"itag"] intValue], [f[@"bitrate"] intValue],
-                                         [f[@"width"] intValue], h, [f[@"contentLength"] longLongValue], TRQualityName(h),
+                                         [f[@"width"] intValue], h, [f[@"contentLength"] longLongValue], TRQualityName(TRQualityOf(f)),
                                          f[@"initRange"], f[@"indexRange"]);
             if (fs) [adaptive addObject:fs];
         }

@@ -1,3 +1,4 @@
+#import <objc/message.h>
 // channelheader.x
 // TubeReplacer - channel page header: avatar below the banner, title and a theme-coloured subscribe
 // button next to it.
@@ -144,6 +145,23 @@ static BOOL TRNoBanner(id v) { return majorVersion() == 12 && [objc_getAssociate
 - (YTC4TabbedHeaderView *)headerView;
 @end
 
+// v11: the channel banner stayed the default one (the app's own image request for the web's banner link comes to nothing):
+// load the banner ourselves and put it in the header's banner view
+static NSURL *TRBannerURLFrom(id details, CGFloat want) {
+    NSString *best = nil; CGFloat bestW = 0;
+    @try {
+        NSArray *ths = [details respondsToSelector:@selector(thumbnailsArray)] ? [details performSelector:@selector(thumbnailsArray)] : nil;
+        for (id t in ths) {
+            NSString *u = [t respondsToSelector:@selector(url)] ? [t performSelector:@selector(url)] : nil;
+            if (![u length]) continue;
+            CGFloat w = [t respondsToSelector:@selector(width)] ? (CGFloat)((unsigned (*)(id, SEL))objc_msgSend)(t, @selector(width)) : 0;
+            BOOL better = !best || (w >= want && (bestW < want || w < bestW)) || (bestW < want && w > bestW);
+            if (better) { best = u; bestW = w; }
+        }
+    } @catch (NSException *e) {}
+    if ([best hasPrefix:@"//"]) best = [@"https:" stringByAppendingString:best];
+    return [best length] ? [NSURL URLWithString:best] : nil;
+}
 %hook YTC4TabbedHeaderViewController
 
 // the page colour is derived from the channel's banner: use it for the subscribe button too
@@ -151,6 +169,43 @@ static CGFloat TRLuma(UIColor *c) {
     CGFloat r = 0, g = 0, b = 0, a = 1;
     if (![c getRed:&r green:&g blue:&b alpha:&a]) { CGFloat w = 0; if ([c getWhite:&w alpha:&a]) return w; return 0.5; }
     return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+- (void)loadWithModel:(id)model {
+    %orig;
+    if (majorVersion() != 11) return;
+    @try {
+        BOOL pad = [[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad;
+        id details = nil;
+        if (!pad && [model respondsToSelector:@selector(hasMobileBanner)] && ((BOOL (*)(id, SEL))objc_msgSend)(model, @selector(hasMobileBanner))) details = [model performSelector:@selector(mobileBanner)];
+        if (!details && [model respondsToSelector:@selector(banner)]) details = [model performSelector:@selector(banner)];
+        NSURL *url = TRBannerURLFrom(details, pad ? 1138 : 640);
+        if (!url) return;
+        id hv = [self respondsToSelector:@selector(tabbedHeaderView)] ? [self performSelector:@selector(tabbedHeaderView)] : [self headerView];
+        id bv = [hv respondsToSelector:@selector(bannerImageView)] ? [hv performSelector:@selector(bannerImageView)] : nil;
+        if (!bv) return;
+        [bv retain]; [hv retain];
+        NSString *alt = [[url absoluteString] stringByReplacingOccurrencesOfString:@"yt3.googleusercontent.com" withString:@"yt3.ggpht.com"];
+        void (^fetch)(NSURL *, int) = nil;
+        __block void (^fetchRef)(NSURL *, int);
+        fetch = ^(NSURL *u, int attempt) {
+            NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:u cachePolicy:NSURLRequestReturnCacheDataElseLoad timeoutInterval:20];
+            [NSURLConnection sendAsynchronousRequest:rq queue:[NSOperationQueue mainQueue] completionHandler:^(NSURLResponse *resp, NSData *d, NSError *err) {
+                UIImage *img = [d length] ? [UIImage imageWithData:d] : nil;
+                NSLog(@"[TubeReplacer] v11 banner %@ -> %ld, %lu bytes, %@", u, (long)([resp isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)resp statusCode] : 0), (unsigned long)[d length], img ? @"image" : (err ?: @"not an image"));
+                if (img) {
+                    @try {
+                        if ([bv respondsToSelector:@selector(setImage:animated:)]) ((void (*)(id, SEL, id, BOOL))objc_msgSend)(bv, @selector(setImage:animated:), img, NO);
+                        else if ([bv respondsToSelector:@selector(setImage:)]) [bv performSelector:@selector(setImage:) withObject:img];
+                        if ([hv respondsToSelector:@selector(setHasBannerImage:)]) ((void (*)(id, SEL, BOOL))objc_msgSend)(hv, @selector(setHasBannerImage:), YES);
+                        [hv setNeedsLayout];
+                    } @catch (NSException *e) {}
+                } else if (attempt == 0 && ![alt isEqualToString:[u absoluteString]]) { fetchRef([NSURL URLWithString:alt], 1); return; }
+                [bv release]; [hv release];
+            }];
+        };
+        fetchRef = [fetch copy];
+        fetchRef(url, 0);
+    } @catch (NSException *e) { NSLog(@"[TubeReplacer] v11 banner: %@", e); }
 }
 - (void)themeColorDidChange:(UIColor *)color titleColor:(id)title animated:(BOOL)animated {
     // a light channel colour (white themed banner) with the app's white title text is unreadable: use dark text on it
@@ -169,6 +224,7 @@ static CGFloat TRLuma(UIColor *c) {
 }
 
 %end
+
 
 
 // iPad v11 home grid: more padding around the cards makes them narrower (smaller thumbnails, same column count)

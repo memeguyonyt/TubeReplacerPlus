@@ -36,6 +36,7 @@ NSString *TRCISODuration(NSInteger seconds);             // PT1H2M3S
 NSDictionary *TRCQueryOf(NSURL *url, NSData *body);
 NSString *TRCJSONString(id obj);
 NSString *TRCDecodeURL(NSString *s);
+NSString *TRCRouteURLFor(NSString *vid, int height, int itag); // the local stream of one quality (height 0 = default)
 NSString *TRCRouteURL(NSString *vid);                    // local stream URL for a video id
 NSString *TRCThumb(NSString *vid, NSString *name);
 

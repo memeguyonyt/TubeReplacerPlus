@@ -30,3 +30,10 @@ NSString *TRProxyURLFor(NSURL *url);
 // HD for the stable per-video routes (other YouTube apps): a quality other than 360 sends the player to a local HLS stream
 void TRSetRouteQuality(int height);
 NSString *TRVisionHLS(NSString *vid, int maxHeight, NSString **why);
+// A route for one quality (height; 0 = the default, 720 with the plain 360p stream as the fallback)
+NSString *TRStreamRouteURLForHeight(NSString *vid, int height);
+// "Sign in to confirm you're not a bot": an anonymous visitor id, then the Android / iOS / visionOS / TV players with it on
+// youtubei.googleapis.com and www.youtube.com (what the YouTube app tweak does). A playable player answer, or nil; *ua: the
+// user agent its stream links want
+NSDictionary *TRBotCheckPlayer(NSString *vid, NSString **ua);
+NSDictionary *TRBotCheckPlayerWith(NSString *vid, int client, NSString **ua);

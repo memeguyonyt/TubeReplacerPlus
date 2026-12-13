@@ -562,6 +562,7 @@ static NSString *const kTRCSignInURL = @"https://accounts.google.com/ServiceLogi
     UIView *_box;       // the blue alert box
     UILabel *_title;
     UIButton *_cancel;
+    UIButton *_code;    // "Use a Code": the device-code sign-in instead of Google's page
     UIWebView *_web;
     BOOL _finished;
     CGFloat _kbTop;     // top of the keyboard in the overlay (0 = no keyboard)
@@ -576,7 +577,7 @@ static TRCSignInAlert *sTRCAlert = nil; // retained while on screen
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     _web.delegate = nil; [_web stopLoading];
-    [_overlay release]; [_box release]; [_title release]; [_cancel release]; [_web release];
+    [_overlay release]; [_box release]; [_title release]; [_cancel release]; [_code release]; [_web release];
     [super dealloc];
 }
 
@@ -654,6 +655,17 @@ static UIImage *TRCButtonImage(BOOL pressed) {
     [_cancel addTarget:self action:@selector(cancelTapped) forControlEvents:UIControlEventTouchUpInside];
     [_box addSubview:_cancel];
 
+    // Google's sign-in page can fail in the old web views: offer the code sign-in (google.com/device on another device)
+    _code = [[UIButton buttonWithType:UIButtonTypeCustom] retain];
+    [_code setTitle:@"Use a Code" forState:UIControlStateNormal];
+    _code.titleLabel.font = [UIFont boldSystemFontOfSize:18];
+    [_code setTitleShadowColor:[UIColor colorWithWhite:0 alpha:0.6] forState:UIControlStateNormal];
+    _code.titleLabel.shadowOffset = CGSizeMake(0, -1);
+    [_code setBackgroundImage:TRCButtonImage(NO) forState:UIControlStateNormal];
+    [_code setBackgroundImage:TRCButtonImage(YES) forState:UIControlStateHighlighted];
+    [_code addTarget:self action:@selector(codeTapped) forControlEvents:UIControlEventTouchUpInside];
+    [_box addSubview:_code];
+
     [_overlay addSubview:_box];
     [win addSubview:_overlay];
     [self layout];
@@ -684,7 +696,9 @@ static UIImage *TRCButtonImage(BOOL pressed) {
         if ([l.name isEqualToString:@"gloss"]) l.frame = CGRectMake(0, 0, w, 40);
     }
     _title.frame = CGRectMake(10, 8, w - 20, 26);
-    _cancel.frame = CGRectMake(10, h - 54, w - 20, 44);
+    CGFloat half = floor((w - 30) / 2);
+    _cancel.frame = CGRectMake(10, h - 54, half, 44);
+    _code.frame = CGRectMake(20 + half, h - 54, w - 30 - half, 44);
     _web.frame = CGRectMake(10, 42, w - 20, h - 42 - 62);
 }
 
@@ -707,6 +721,13 @@ static UIImage *TRCButtonImage(BOOL pressed) {
         [_overlay removeFromSuperview];
         if (sTRCAlert == self) { sTRCAlert = nil; [self autorelease]; }
     }];
+}
+
+- (void)codeTapped {
+    NSLog(@"[TubeReplacerClassic] sign-in popup: switching to the code sign-in");
+    _finished = YES;
+    [self close];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ TRCPresentSignInAttempt(0); });
 }
 
 - (void)cancelTapped {
@@ -788,6 +809,12 @@ void TRCPresentSignIn(void) {
         if (sTRCAlert) return;
         // iOS 7 and later draw their own alerts (no room for a page inside): the sheet there
         if ([[[UIDevice currentDevice] systemVersion] floatValue] >= 7.0) { TRCPresentSignInAttempt(0); return; }
+        // iPad: the code sign-in (enter the code at google.com/device on any phone or computer) in a form sheet; Google's
+        // sign-in page no longer works in iOS 6's web view
+        if ([[UIDevice currentDevice] respondsToSelector:@selector(userInterfaceIdiom)] && [[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad) {
+            NSLog(@"[TubeReplacerClassic] iPad: presenting the code sign-in");
+            TRCPresentSignInAttempt(0); return;
+        }
         NSLog(@"[TubeReplacerClassic] presenting the YouTube Password sign-in popup");
         sTRCAlert = [[TRCSignInAlert alloc] init];
         [sTRCAlert show];

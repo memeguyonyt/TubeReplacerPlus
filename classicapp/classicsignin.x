@@ -85,6 +85,35 @@
 
 %end
 
+// The iPad app (1.0 on iPad) has its own Sign In button on YTContentView: it flipped to "Sign Out" without asking for
+// an account, because these never reached YTSignInOutController's hooks
+%hook YTContentView
+
+- (void)_signIn {
+    NSLog(@"[TubeReplacerClassic] sign-in: YTContentView _signIn (signed in=%d)", TRCSignedIn());
+    if (TRCSignedIn()) { TRCApplySignedInState(); return; }
+    TRCPresentSignIn();
+}
+
+- (void)_signInOutPressed {
+    NSLog(@"[TubeReplacerClassic] sign-in: YTContentView _signInOutPressed (signed in=%d)", TRCSignedIn());
+    if (TRCSignedIn()) { %orig; return; }
+    TRCPresentSignIn();
+}
+
+- (void)_signOut {
+    NSLog(@"[TubeReplacerClassic] sign-out: YTContentView _signOut");
+    TRCSignOut();
+    %orig;
+}
+
+- (void)_didAuthenticateAccount:(id)account {
+    NSLog(@"[TubeReplacerClassic] sign-in: YTContentView _didAuthenticateAccount: %@ (signed in=%d)", account, TRCSignedIn());
+    %orig;
+}
+
+%end
+
 %hook YTController
 
 - (void)authenticatorNeedsAccountAndPassword:(id)authenticator {

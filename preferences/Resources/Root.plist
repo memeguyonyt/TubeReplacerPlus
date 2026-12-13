@@ -727,6 +727,30 @@
 		</dict>
 		<dict>
 			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<string>30</string>
+			<key>defaults</key>
+			<string>dev.preloading.tubereplacer.preferences</string>
+			<key>key</key>
+			<string>HDFrameRate</string>
+			<key>label</key>
+			<string>HD frame rate</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>validValues</key>
+			<array>
+				<string>30</string>
+				<string>60</string>
+			</array>
+			<key>validTitles</key>
+			<array>
+				<string>30 fps (smoother on older devices)</string>
+				<string>60 fps when the video has it</string>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
 			<string>PSEditTextCell</string>
 			<key>defaults</key>
 			<string>dev.preloading.tubereplacer.preferences</string>
@@ -802,38 +826,6 @@
 			<string>ClassicQuality</string>
 			<key>label</key>
 			<string>settings.video.classic_quality</string>
-			<key>detail</key>
-			<string>PSListItemsController</string>
-			<key>validValues</key>
-			<array>
-				<string>1080</string>
-				<string>720</string>
-				<string>480</string>
-				<string>360</string>
-				<string>240</string>
-				<string>144</string>
-			</array>
-			<key>validTitles</key>
-			<array>
-				<string>1080p</string>
-				<string>720p</string>
-				<string>480p</string>
-				<string>360p</string>
-				<string>240p</string>
-				<string>144p</string>
-			</array>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSLinkListCell</string>
-			<key>default</key>
-			<string>360</string>
-			<key>defaults</key>
-			<string>dev.preloading.tubereplacer.preferences</string>
-			<key>key</key>
-			<string>ClientsQuality</string>
-			<key>label</key>
-			<string>settings.video.clients_quality</string>
 			<key>detail</key>
 			<string>PSListItemsController</string>
 			<key>validValues</key>
@@ -954,6 +946,18 @@
 			<string>settings.experimental.show_live_content</string>
 			<key>default</key>
 			<false/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>dev.preloading.tubereplacer.preferences</string>
+			<key>key</key>
+			<string>TabloidUI</string>
+			<key>label</key>
+			<string>2015 tabbed layout (10.x)</string>
 		</dict>
 		<dict>
 			<key>cell</key>

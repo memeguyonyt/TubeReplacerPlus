@@ -30,8 +30,18 @@ NSString* localizedStringForKeyUILib(NSString *key) {
 
 
 // youtube has a built in version checker... but they changed the version checker name between versions.... soooooooo
+// Read from the app's Info.plist file itself, once: version spoofers change -[NSBundle infoDictionary] at run time (12.x reported as
+// 20.x got the 18.x+ "You" tab, the create button and 13.x's Activity tab), and every code path here depends on the real version.
 NSString* version() {
-  return [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"];
+  static NSString *v = nil;
+  if (!v) {
+    NSString *path = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"Info.plist"];
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
+    id s = d[@"CFBundleShortVersionString"];
+    if (![s isKindOfClass:[NSString class]] || ![s length]) s = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"];
+    v = [s copy];
+  }
+  return v;
 }
 
 // All 2.x releases we know about share the 2.0.0 code paths.
@@ -172,7 +182,9 @@ void TRLogf(NSString *format, ...) {
             [p addObject:[NSTemporaryDirectory() stringByAppendingPathComponent:@"TubeReplacer.log"]];
             paths = [p retain];
         });
-        NSString *app = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"] ?: @"?";
+        NSString *rep = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"] ?: @"?";
+        NSString *app = version() ?: rep;
+        if (![rep isEqualToString:app]) app = [NSString stringWithFormat:@"%@, reported as %@", app, rep]; // a version spoofer is active
         NSData *line = [[NSString stringWithFormat:@"%@ [%@] %@\n", [NSDate date], app, msg] dataUsingEncoding:NSUTF8StringEncoding];
         @synchronized (lock) {
             NSFileManager *fm = [NSFileManager defaultManager];

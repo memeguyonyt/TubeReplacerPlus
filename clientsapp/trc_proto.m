@@ -331,11 +331,6 @@ __attribute__((constructor)) static void TRCInit(void) {
         });
         static NSMutableDictionary *last = nil;
         last = [[NSMutableDictionary alloc] init];
-        {   // the "Other YouTube apps quality" setting (360 = the plain stream as before)
-            NSDictionary *pr = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/dev.preloading.tubereplacer.preferences.plist"];
-            id q = pr[@"ClientsQuality"];
-            TRSetRouteQuality([q respondsToSelector:@selector(intValue)] ? [q intValue] : 360);
-        }
         TRSetStreamResolver(^NSDictionary *(NSString *vid) {
             NSDate *prev; @synchronized (last) { prev = last[vid]; last[vid] = [NSDate date]; }
             if (prev && [[NSDate date] timeIntervalSinceDate:prev] > 5) TRCForgetPlayer(vid);   // a refresh after the link stopped working

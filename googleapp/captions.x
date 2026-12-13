@@ -82,9 +82,12 @@ NSArray *TRCaptionTrackJSON(NSString *videoID, NSArray *origTracks) {
         if (same) {
             NSMutableDictionary *m = [[orig[i] mutableCopy] autorelease];
             m[@"baseUrl"] = t[@"url"];
+            // the name both ways: 10.x's picker reads it as runs (with only simpleText its rows were blank)
+            if ([t[@"name"] isKindOfClass:[NSString class]] && [t[@"name"] length]) m[@"name"] = @{ @"simpleText": t[@"name"], @"runs": @[ @{ @"text": t[@"name"] } ] };
             [out addObject:m];
         } else {
-            [out addObject:@{ @"baseUrl": t[@"url"], @"name": @{ @"simpleText": t[@"name"] }, @"vssId": [t[@"vss"] length] ? t[@"vss"] : [@"." stringByAppendingString:t[@"lang"]],
+            NSString *nm = [t[@"name"] isKindOfClass:[NSString class]] ? t[@"name"] : @"";
+            [out addObject:@{ @"baseUrl": t[@"url"], @"name": @{ @"simpleText": nm, @"runs": @[ @{ @"text": nm } ] }, @"vssId": [t[@"vss"] length] ? t[@"vss"] : [@"." stringByAppendingString:t[@"lang"]],
                               @"languageCode": t[@"lang"] }];
         }
     }

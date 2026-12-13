@@ -491,6 +491,84 @@ static NSDictionary *TRCPickMuxed(NSDictionary *j) {
     return best;
 }
 
+// "Sign in to confirm you're not a bot": the YouTube app tweak gets past it (googleapp/playerservice.x TRBotCheckFallback) by first
+// taking an anonymous visitor id (visitor_id), then asking the player again with it (context + X-Goog-Visitor-Id), with the
+// client name / version headers, as the current Android / iOS / visionOS / TV apps, on youtubei.googleapis.com and www.youtube.com.
+// The clients here asked with none of that, so YouTube turned every one of them down.
+static NSString *gTRCVisitor = nil;
+static NSDictionary *TRCBotClient(int c) {
+    switch (c) {
+        case 3: return @{ @"clientName": @"ANDROID", @"clientVersion": @"20.10.38", @"androidSdkVersion": @30, @"osName": @"Android", @"osVersion": @"11",
+                          @"ua": @"com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip" };
+        case 5: return @{ @"clientName": @"IOS", @"clientVersion": @"20.10.4", @"deviceMake": @"Apple", @"deviceModel": @"iPhone16,2", @"osName": @"iPhone", @"osVersion": @"18.3.2.22D82",
+                          @"ua": @"com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)" };
+        case 101: return @{ @"clientName": @"VISIONOS", @"clientVersion": @"0.1", @"deviceMake": @"Apple", @"deviceModel": @"RealityDevice14,1", @"osName": @"visionOS", @"osVersion": @"1.3.21O771",
+                            @"ua": @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15" };
+        case 7: return @{ @"clientName": @"TVHTML5", @"clientVersion": @"7.20250312.16.00",
+                          @"ua": @"Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/4.0 Chrome/76.0.3809.146 TV Safari/537.36" };
+        default: return @{ @"clientName": @"WEB", @"clientVersion": @"2.20250312.04.00",
+                           @"ua": @"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36" };
+    }
+}
+static NSDictionary *TRCBotCall(NSString *endpoint, NSDictionary *body, int c, NSString *host) {
+    NSMutableDictionary *client = [[TRCBotClient(c) mutableCopy] autorelease];
+    NSString *ua = [[client[@"ua"] retain] autorelease]; [client removeObjectForKey:@"ua"];
+    client[@"hl"] = @"en"; client[@"gl"] = @"US";
+    NSString *vd = nil; @synchronized ([NSNull class]) { vd = [[gTRCVisitor retain] autorelease]; }
+    if ([vd length]) client[@"visitorData"] = vd;
+    NSMutableDictionary *b = [NSMutableDictionary dictionaryWithDictionary:body ?: @{}];
+    b[@"context"] = @{ @"client": client };
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"https://%@/youtubei/v1/%@?prettyPrint=false", host, endpoint]]
+                                                     cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20.0];
+    [r setHTTPMethod:@"POST"];
+    [r setHTTPBody:[NSJSONSerialization dataWithJSONObject:b options:0 error:nil]];
+    [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [r setValue:ua forHTTPHeaderField:@"User-Agent"];
+    [r setValue:[NSString stringWithFormat:@"%d", c] forHTTPHeaderField:@"X-YouTube-Client-Name"];
+    [r setValue:client[@"clientVersion"] forHTTPHeaderField:@"X-YouTube-Client-Version"];
+    [r setValue:@"https://www.youtube.com" forHTTPHeaderField:@"Origin"];
+    if ([vd length]) [r setValue:vd forHTTPHeaderField:@"X-Goog-Visitor-Id"];
+    [NSURLProtocol setProperty:@YES forKey:@"TRCSkip" inRequest:r];
+    NSHTTPURLResponse *resp = nil;
+    NSData *d = [NSURLConnection sendSynchronousRequest:r returningResponse:&resp error:nil];
+    id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    if (![j isKindOfClass:[NSDictionary class]]) return nil;
+    id nv = [j[@"responseContext"] isKindOfClass:[NSDictionary class]] ? j[@"responseContext"][@"visitorData"] : nil;
+    if ([nv isKindOfClass:[NSString class]] && [nv length]) @synchronized ([NSNull class]) { if (![gTRCVisitor isEqualToString:nv]) { [gTRCVisitor release]; gTRCVisitor = [nv copy]; } }
+    return j;
+}
+static NSDictionary *TRCBotFallback(NSString *vid, NSString **uaOut) {
+    @synchronized ([NSNull class]) { [gTRCVisitor release]; gTRCVisitor = nil; }
+    TRCBotCall(@"visitor_id", @{}, 1, @"www.youtube.com");
+    BOOL have; @synchronized ([NSNull class]) { have = [gTRCVisitor length] > 0; }
+    TRCLog(@"bot check: visitor id %@", have ? @"taken" : @"not given");
+    for (NSString *host in @[ @"youtubei.googleapis.com", @"www.youtube.com" ]) {
+        for (NSNumber *cn in @[ @3, @5, @101, @7 ]) {
+            int c = [cn intValue];
+            NSDictionary *j = TRCBotCall(@"player", @{ @"videoId": vid, @"contentCheckOk": @YES, @"racyCheckOk": @YES }, c, host);
+            NSString *st = j[@"playabilityStatus"][@"status"];
+            TRCLog(@"bot check fallback %@ client %d on %@: %@ (%@)", vid, c, host, st ?: @"no answer", j[@"playabilityStatus"][@"reason"] ?: @"-");
+            if ([st isEqualToString:@"OK"] && (TRCPickMuxed(j) || [j[@"streamingData"][@"hlsManifestUrl"] length] || [j[@"streamingData"][@"adaptiveFormats"] count])) { if (uaOut) *uaOut = TRCBotClient(c)[@"ua"]; return j; }
+        }
+    }
+    return nil;
+}
+
+// the tallest H.264 video the player lists (the qualities offered to the app), 0 when unknown
+static int TRCMaxHeight(NSDictionary *j) {
+    int m = 0;
+    NSDictionary *sd = [j[@"streamingData"] isKindOfClass:[NSDictionary class]] ? j[@"streamingData"] : nil;
+    for (NSString *k in @[ @"formats", @"adaptiveFormats" ]) {
+        NSArray *a = [sd[k] isKindOfClass:[NSArray class]] ? sd[k] : nil;
+        for (NSDictionary *f in a) if ([f isKindOfClass:[NSDictionary class]] && [[f[@"mimeType"] description] rangeOfString:@"avc1"].location != NSNotFound) m = MAX(m, MIN([f[@"height"] intValue], [f[@"width"] intValue] ?: 99999));
+    }
+    return m;
+}
+static NSDictionary *TRCWithMax(NSDictionary *o, NSDictionary *j) {
+    int m = TRCMaxHeight(j);
+    if (!m || !o) return o;
+    NSMutableDictionary *r = [NSMutableDictionary dictionaryWithDictionary:o]; r[@"maxh"] = @(m); return r;
+}
 NSDictionary *TRCStreamFor(NSString *vid) {
     NSString *why = nil;
     for (YoutubeClientType *c in @[ [YoutubeClientType androidClient], [YoutubeClientType androidVrClient], [YoutubeClientType iosClient], [YoutubeClientType tvEmbeddedClient], [YoutubeClientType visionOSClient], [YoutubeClientType webMobileClient] ]) {
@@ -498,9 +576,9 @@ NSDictionary *TRCStreamFor(NSString *vid) {
         NSDictionary *f = TRCPickMuxed(j);
         if (f) {
             NSDictionary *vd = j[@"videoDetails"];
-            return @{ @"url": f[@"url"], @"ua": c.useragent ?: @"", @"length": @([f[@"contentLength"] longLongValue]),
+            return TRCWithMax(@{ @"url": f[@"url"], @"ua": c.useragent ?: @"", @"length": @([f[@"contentLength"] longLongValue]),
                       @"title": vd[@"title"] ?: @"", @"author": vd[@"author"] ?: @"", @"seconds": @([vd[@"lengthSeconds"] longLongValue]),
-                      @"views": @([vd[@"viewCount"] longLongValue]), @"keywords": vd[@"keywords"] ?: @[] };
+                      @"views": @([vd[@"viewCount"] longLongValue]), @"keywords": vd[@"keywords"] ?: @[] }, j);
         }
         NSString *hls = j[@"streamingData"][@"hlsManifestUrl"];
         if ([hls isKindOfClass:[NSString class]] && [hls length]) {   // a live stream: iOS plays the HLS manifest itself
@@ -521,6 +599,28 @@ NSDictionary *TRCStreamFor(NSString *vid) {
                    j[@"playabilityStatus"][@"reason"] ?: j[@"playabilityStatus"][@"status"] ?: @"no formats",
                    (unsigned long)[fm count], (unsigned long)fu, (unsigned long)fc, [tags componentsJoinedByString:@"/"], (unsigned long)[ad count], (unsigned long)au,
                    [sd[@"hlsManifestUrl"] length] ? @"yes" : @"no", [sd[@"dashManifestUrl"] length] ? @"yes" : @"no", [sd[@"serverAbrStreamingUrl"] length] ? @"yes" : @"no");
+        }
+    }
+    {
+        NSString *ua = nil;
+        NSDictionary *j = TRCBotFallback(vid, &ua);
+        NSDictionary *f = TRCPickMuxed(j), *vd = j[@"videoDetails"];
+        if (f) return TRCWithMax(@{ @"url": f[@"url"], @"ua": ua ?: @"", @"length": @([f[@"contentLength"] longLongValue]),
+                         @"title": vd[@"title"] ?: @"", @"author": vd[@"author"] ?: @"", @"seconds": @([vd[@"lengthSeconds"] longLongValue]),
+                         @"views": @([vd[@"viewCount"] longLongValue]), @"keywords": vd[@"keywords"] ?: @[] }, j);
+        NSString *hls = j[@"streamingData"][@"hlsManifestUrl"];
+        BOOL live = [vd[@"isLive"] boolValue] || ([vd[@"isLiveContent"] boolValue] && ![vd[@"lengthSeconds"] longLongValue]);
+        if (j && !live) {
+            // no plain file (YouTube now gives only separate video and audio): every quality as a local stream joined on this device
+            TRCLog(@"stream %@: local streams up to %dp", vid, TRCMaxHeight(j));
+            return TRCWithMax(@{ @"local": @YES, @"title": vd[@"title"] ?: @"", @"author": vd[@"author"] ?: @"", @"seconds": @([vd[@"lengthSeconds"] longLongValue]),
+                                 @"views": @([vd[@"viewCount"] longLongValue]), @"keywords": vd[@"keywords"] ?: @[] }, j);
+        }
+        if ([hls length]) { // a live stream: the iOS client's own stream list (iOS plays it itself)
+            NSMutableDictionary *o = [NSMutableDictionary dictionaryWithDictionary:@{ @"hls": hls, @"ua": ua ?: @"", @"title": vd[@"title"] ?: @"", @"author": vd[@"author"] ?: @"",
+                @"seconds": @([vd[@"lengthSeconds"] longLongValue]), @"views": @([vd[@"viewCount"] longLongValue]), @"keywords": vd[@"keywords"] ?: @[] }];
+            if (live) o[@"live"] = @YES;
+            return o;
         }
     }
     return @{ @"error": why ?: @"No playable stream was found for this video." };

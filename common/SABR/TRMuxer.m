@@ -928,14 +928,50 @@ static void TRTSPes(NSMutableData *out, uint16_t pid, uint8_t sid, uint64_t pts,
 @implementation TRHLSFrag
 - (void)dealloc { [data release]; [samples release]; [super dealloc]; }
 @end
+// a byte span of a stream in small pieces over a few connections at once (as YouTube's own player asks for it):
+// googlevideo slows down each connection, so one big request for a HD fragment can take longer than its time limit
+static NSData *TRPiecesGET(NSString *url, NSString *ua, uint64_t start, uint32_t size, NSInteger *codeOut) {
+    const uint32_t piece = 256 * 1024;
+    NSUInteger n = (size + piece - 1) / piece;
+    if (n <= 1) {
+        NSData *d = nil; NSInteger code = 0;
+        for (int a = 0; a < 3 && !d; a++) { d = RangeGET(url, ua, start, start + size - 1, &code); if ((code != 200 && code != 206) || [d length] < size) d = nil; }
+        if (codeOut) *codeOut = code;
+        return d;
+    }
+    static dispatch_semaphore_t slots = NULL;   // at most 6 downloads at once over all pieces (prefetch included)
+    static dispatch_once_t so; dispatch_once(&so, ^{ slots = dispatch_semaphore_create(6); });
+    NSMutableData *buf = [NSMutableData dataWithLength:size]; // used inside the blocks, which keep it alive past a time-out
+    __block BOOL bad = NO; __block NSInteger lastCode = 0;
+    dispatch_group_t g = dispatch_group_create();
+    for (NSUInteger i = 0; i < n; i++) {
+        dispatch_group_async(g, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            if (bad) return;
+            uint64_t s0 = start + (uint64_t)i * piece; uint32_t len = (uint32_t)MIN((uint64_t)piece, start + size - s0);
+            dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
+            NSData *d = nil; NSInteger code = 0;
+            for (int a = 0; a < 4 && !d && !bad; a++) { @autoreleasepool { d = [RangeGET(url, ua, s0, s0 + len - 1, &code) retain]; } if ((code != 200 && code != 206) || [d length] < len) { [d release]; d = nil; } }
+            dispatch_semaphore_signal(slots);
+            if (d) { memcpy((uint8_t *)[buf mutableBytes] + (s0 - start), [d bytes], len); [d release]; } else { bad = YES; lastCode = code; }
+        });
+    }
+    long timedOut = dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_SEC));
+    dispatch_release(g);
+    if (codeOut) *codeOut = lastCode ?: 206;
+    if (timedOut) { bad = YES; return nil; }
+    return bad ? nil : buf;
+}
 static TRHLSFrag *TRHLSFetchFrag(TRHLSTrack *t, NSUInteger k, NSCache *cache, NSString **why) {
     NSString *key = [NSString stringWithFormat:@"%p/%lu", t, (unsigned long)k];
     TRHLSFrag *f = [cache objectForKey:key];
     if (f) return f;
     uint64_t fo = t->fragOff[k]; uint32_t fs = t->fragSize[k];
-    NSInteger code = 0; NSData *frag = nil;
-    for (int a = 0; a < 3 && ![frag length]; a++) { frag = RangeGET(t->url, t->ua, fo, fo + fs - 1, &code); if ((code != 200 && code != 206) || [frag length] < fs) frag = nil; }
+    NSInteger code = 0;
+    NSTimeInterval t0 = [NSDate timeIntervalSinceReferenceDate];
+    NSData *frag = TRPiecesGET(t->url, t->ua, fo, fs, &code);
     if (!frag) { *why = [NSString stringWithFormat:@"fragment http %ld", (long)code]; return nil; }
+    if (t->video && (k < 3 || k % 20 == 0) && TRMuxLogHook)
+        TRMuxLogHook([NSString stringWithFormat:@"piece %lu (%ldp): %u KB in %.1fs", (unsigned long)k, (long)t->height, fs / 1024, [NSDate timeIntervalSinceReferenceDate] - t0]);
     NSMutableData *samples = [NSMutableData data]; uint64_t need = 0;
     if (!ParseFragment(frag, fo, samples, &need)) { *why = @"unreadable fragment"; return nil; }
     f = [[[TRHLSFrag alloc] init] autorelease];
@@ -1075,14 +1111,14 @@ static NSObject<TRHTTPResponse> *TRHLSResponse(NSString *path) {
         NSString *why = nil;
         NSTimeInterval t0 = [NSDate timeIntervalSinceReferenceDate];
         NSData *seg = TRHLSSegment(t, set->audio, k, set->segCache, &why);
-        if (!seg) { NSLog(@"[TubeReplacer] remux: %@ failed: %@", file, why); return nil; }
+        if (!seg) { NSLog(@"[TubeReplacer] remux: %@ failed: %@", file, why); if (TRMuxLogHook) TRMuxLogHook([NSString stringWithFormat:@"local stream %@ failed: %@", file, why]); return nil; }
         if (k < 3 || k % 20 == 0) NSLog(@"[TubeReplacer] remux: %@ %lu bytes in %.2fs", file, (unsigned long)[seg length], [NSDate timeIntervalSinceReferenceDate] - t0);
         // fetch the next fragments while this one plays
         if (k + 1 < t->nfrags) {
             TRHLSTrack *tt = [t retain]; TRHLSSet *ss = [set retain];
             dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
                 NSString *w = nil;
-                for (NSUInteger n = k + 1; n < tt->nfrags && n <= k + 2; n++) TRHLSFetchFrag(tt, n, ss->segCache, &w);
+                for (NSUInteger n = k + 1; n < tt->nfrags && n <= k + 3; n++) { @autoreleasepool { TRHLSFetchFrag(tt, n, ss->segCache, &w); } }
                 [tt release]; [ss release];
             });
         }
@@ -1124,41 +1160,161 @@ static NSDictionary *TRMXCall(NSString *endpoint, NSDictionary *body, int c) {
     if ([nv isKindOfClass:[NSString class]] && [nv length]) @synchronized ([TRHLSSet class]) { if (![gTRMXVisitor isEqualToString:nv]) { [gTRMXVisitor release]; gTRMXVisitor = [nv copy]; } }
     return j;
 }
+static NSDictionary *TRBotClient(int c) {
+    switch (c) {
+        case 3: return @{ @"clientName": @"ANDROID", @"clientVersion": @"20.10.38", @"androidSdkVersion": @30, @"osName": @"Android", @"osVersion": @"11",
+                          @"ua": @"com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip" };
+        case 5: return @{ @"clientName": @"IOS", @"clientVersion": @"20.10.4", @"deviceMake": @"Apple", @"deviceModel": @"iPhone16,2", @"osName": @"iPhone", @"osVersion": @"18.3.2.22D82",
+                          @"ua": @"com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)" };
+        case 101: return @{ @"clientName": @"VISIONOS", @"clientVersion": @"0.1", @"deviceMake": @"Apple", @"deviceModel": @"RealityDevice14,1", @"osName": @"visionOS", @"osVersion": @"1.3.21O771",
+                            @"ua": @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15" };
+        case 7: return @{ @"clientName": @"TVHTML5", @"clientVersion": @"7.20250312.16.00",
+                          @"ua": @"Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/4.0 Chrome/76.0.3809.146 TV Safari/537.36" };
+        default: return @{ @"clientName": @"WEB", @"clientVersion": @"2.20250312.04.00",
+                           @"ua": @"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36" };
+    }
+}
+static NSString *gTRBotVisitor = nil;
+static NSDictionary *TRBotCall(NSString *endpoint, NSDictionary *body, int c, NSString *host) {
+    NSMutableDictionary *client = [[TRBotClient(c) mutableCopy] autorelease];
+    NSString *ua = [[client[@"ua"] retain] autorelease]; [client removeObjectForKey:@"ua"];
+    client[@"hl"] = @"en"; client[@"gl"] = @"US";
+    NSString *vd = nil; @synchronized ([NSNull class]) { vd = [[gTRBotVisitor retain] autorelease]; }
+    if ([vd length]) client[@"visitorData"] = vd;
+    NSMutableDictionary *b = [NSMutableDictionary dictionaryWithDictionary:body ?: @{}];
+    b[@"context"] = @{ @"client": client };
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"https://%@/youtubei/v1/%@?prettyPrint=false", host, endpoint]]
+                                                     cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20.0];
+    [r setHTTPMethod:@"POST"];
+    [r setHTTPBody:[NSJSONSerialization dataWithJSONObject:b options:0 error:nil]];
+    [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [r setValue:ua forHTTPHeaderField:@"User-Agent"];
+    [r setValue:[NSString stringWithFormat:@"%d", c] forHTTPHeaderField:@"X-YouTube-Client-Name"];
+    [r setValue:client[@"clientVersion"] forHTTPHeaderField:@"X-YouTube-Client-Version"];
+    [r setValue:@"https://www.youtube.com" forHTTPHeaderField:@"Origin"];
+    if ([vd length]) [r setValue:vd forHTTPHeaderField:@"X-Goog-Visitor-Id"];
+    [NSURLProtocol setProperty:@YES forKey:@"TRCSkip" inRequest:r];
+    NSData *d = [NSURLConnection sendSynchronousRequest:r returningResponse:nil error:nil];
+    id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    if (![j isKindOfClass:[NSDictionary class]]) return nil;
+    id nv = [j[@"responseContext"] isKindOfClass:[NSDictionary class]] ? j[@"responseContext"][@"visitorData"] : nil;
+    if ([nv isKindOfClass:[NSString class]] && [nv length]) @synchronized ([NSNull class]) { if (![gTRBotVisitor isEqualToString:nv]) { [gTRBotVisitor release]; gTRBotVisitor = [nv copy]; } }
+    return j;
+}
+// one player (c) with a fresh visitor id, on both hosts; cached a while per video and player
+NSDictionary *TRBotCheckPlayerWith(NSString *vid, int c, NSString **uaOut) {
+    if (![vid length]) return nil;
+    static NSMutableDictionary *cache = nil; if (!cache) cache = [[NSMutableDictionary alloc] init];
+    NSString *key = [NSString stringWithFormat:@"%@|%d", vid, c];
+    @synchronized (cache) {
+        NSDictionary *e = cache[key];
+        if (e && [[NSDate date] timeIntervalSinceDate:e[@"t"]] < 3 * 3600) { if (uaOut) *uaOut = e[@"ua"]; return e[@"j"]; }
+    }
+    @synchronized ([NSNull class]) { [gTRBotVisitor release]; gTRBotVisitor = nil; }
+    TRBotCall(@"visitor_id", @{}, 1, @"www.youtube.com");
+    for (NSString *host in @[ @"youtubei.googleapis.com", @"www.youtube.com" ]) {
+        NSDictionary *j = TRBotCall(@"player", @{ @"videoId": vid, @"contentCheckOk": @YES, @"racyCheckOk": @YES }, c, host);
+        NSDictionary *ps = [j[@"playabilityStatus"] isKindOfClass:[NSDictionary class]] ? j[@"playabilityStatus"] : nil;
+        if (TRMuxLogHook) TRMuxLogHook([NSString stringWithFormat:@"local stream player %d on %@ for %@: %@ (%@)", c, host, vid, ps[@"status"] ?: @"no answer", ps[@"reason"] ?: @"-"]);
+        if ([ps[@"status"] isEqual:@"OK"] && [j[@"streamingData"] isKindOfClass:[NSDictionary class]]) {
+            NSString *ua = TRBotClient(c)[@"ua"];
+            @synchronized (cache) { if ([cache count] > 40) [cache removeAllObjects]; cache[key] = @{ @"j": j, @"ua": ua, @"t": [NSDate date] }; }
+            if (uaOut) *uaOut = ua;
+            return j;
+        }
+    }
+    return nil;
+}
+NSDictionary *TRBotCheckPlayer(NSString *vid, NSString **uaOut) {
+    if (![vid length]) return nil;
+    static NSMutableDictionary *cache = nil; if (!cache) cache = [[NSMutableDictionary alloc] init];
+    @synchronized (cache) {
+        NSDictionary *e = cache[vid];
+        if (e && [[NSDate date] timeIntervalSinceDate:e[@"t"]] < 3 * 3600) { if (uaOut) *uaOut = e[@"ua"]; return e[@"j"]; }
+    }
+    @synchronized ([NSNull class]) { [gTRBotVisitor release]; gTRBotVisitor = nil; }
+    TRBotCall(@"visitor_id", @{}, 1, @"www.youtube.com");
+    for (NSString *host in @[ @"youtubei.googleapis.com", @"www.youtube.com" ]) {
+        for (NSNumber *cn in @[ @3, @5, @101, @7 ]) {
+            int c = [cn intValue];
+            NSDictionary *j = TRBotCall(@"player", @{ @"videoId": vid, @"contentCheckOk": @YES, @"racyCheckOk": @YES }, c, host);
+            NSDictionary *ps = [j[@"playabilityStatus"] isKindOfClass:[NSDictionary class]] ? j[@"playabilityStatus"] : nil;
+            NSLog(@"[TubeReplacer] bot check fallback %@ client %d on %@: %@ (%@)", vid, c, host, ps[@"status"] ?: @"no answer", ps[@"reason"] ?: @"-");
+            if ([ps[@"status"] isEqual:@"OK"] && [j[@"streamingData"] isKindOfClass:[NSDictionary class]]) {
+                NSString *ua = TRBotClient(c)[@"ua"];
+                @synchronized (cache) { if ([cache count] > 30) [cache removeAllObjects]; cache[vid] = @{ @"j": j, @"ua": ua, @"t": [NSDate date] }; }
+                if (uaOut) *uaOut = ua;
+                return j;
+            }
+        }
+    }
+    return nil;
+}
+
+// the best H.264 video up to maxH and an AAC audio (both with their index ranges) of a player answer
+static int TRQ(NSDictionary *f) { int h = [f[@"height"] intValue], w = [f[@"width"] intValue]; return (w && w < h) ? w : h; } // the quality name (vertical videos: the width)
+static BOOL TRPickAV(NSDictionary *j, int maxH, NSDictionary **bvOut, NSDictionary **baOut) {
+    NSArray *af = [j[@"streamingData"] isKindOfClass:[NSDictionary class]] ? j[@"streamingData"][@"adaptiveFormats"] : nil;
+    NSDictionary *bv = nil, *ba = nil, *low = nil;
+    for (NSDictionary *f in ([af isKindOfClass:[NSArray class]] ? af : @[])) {
+        if (![f isKindOfClass:[NSDictionary class]] || ![f[@"url"] length] || ![f[@"initRange"] isKindOfClass:[NSDictionary class]] || ![f[@"indexRange"] isKindOfClass:[NSDictionary class]]) continue;
+        NSString *mime = f[@"mimeType"];
+        if ([mime hasPrefix:@"video/mp4"] && [mime rangeOfString:@"avc1"].location != NSNotFound) {
+            if (TRQ(f) <= maxH && (!bv || TRQ(f) > TRQ(bv))) bv = f;
+            if (!low || TRQ(f) < TRQ(low)) low = f;
+        } else if ([mime hasPrefix:@"audio/mp4"] && [mime rangeOfString:@"mp4a"].location != NSNotFound) {
+            if (!ba || [[f[@"itag"] description] isEqualToString:@"140"]) ba = f;
+        }
+    }
+    if (!bv) bv = low; // nothing that small: the smallest there is
+    if (bvOut) *bvOut = bv;
+    if (baOut) *baOut = ba;
+    return bv && ba;
+}
 // a local HLS stream of the best H.264 rendition up to maxH (+ AAC), or nil
 NSString *TRVisionHLS(NSString *vid, int maxH, NSString **why) {
     @try {
+        NSString *ua = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+        NSDictionary *bv = nil, *ba = nil;
         BOOL have; @synchronized ([TRHLSSet class]) { have = [gTRMXVisitor length] > 0; }
         if (!have) TRMXCall(@"visitor_id", @{}, 1);
-        NSDictionary *j = nil;
-        for (int a = 0; a < 3; a++) {
-            j = TRMXCall(@"player", @{ @"videoId": vid, @"contentCheckOk": @YES, @"racyCheckOk": @YES }, 101);
-            id st = [j[@"playabilityStatus"] isKindOfClass:[NSDictionary class]] ? j[@"playabilityStatus"][@"status"] : nil;
-            if ([st isEqual:@"OK"]) break;
-            j = nil;
+        NSDictionary *j = TRMXCall(@"player", @{ @"videoId": vid, @"contentCheckOk": @YES, @"racyCheckOk": @YES }, 101);
+        id st = [j[@"playabilityStatus"] isKindOfClass:[NSDictionary class]] ? j[@"playabilityStatus"][@"status"] : nil;
+        if (![st isEqual:@"OK"] || !TRPickAV(j, maxH, &bv, &ba)) {
             @synchronized ([TRHLSSet class]) { [gTRMXVisitor release]; gTRMXVisitor = nil; }
-            [NSThread sleepForTimeInterval:0.4 * (a + 1)];
-        }
-        if (!j) { if (why) *why = @"visionOS refused"; return nil; }
-        NSArray *af = [j[@"streamingData"] isKindOfClass:[NSDictionary class]] ? j[@"streamingData"][@"adaptiveFormats"] : nil;
-        NSDictionary *bv = nil, *ba = nil;
-        for (NSDictionary *f in ([af isKindOfClass:[NSArray class]] ? af : @[])) {
-            if (![f isKindOfClass:[NSDictionary class]] || ![f[@"url"] length] || ![f[@"initRange"] isKindOfClass:[NSDictionary class]] || ![f[@"indexRange"] isKindOfClass:[NSDictionary class]]) continue;
-            NSString *mime = f[@"mimeType"];
-            if ([mime hasPrefix:@"video/mp4"] && [mime rangeOfString:@"avc1"].location != NSNotFound) {
-                int h = [f[@"height"] intValue];
-                if (h <= maxH && (!bv || h > [bv[@"height"] intValue])) bv = f;
-            } else if ([mime hasPrefix:@"audio/mp4"] && [mime rangeOfString:@"mp4a"].location != NSNotFound) {
-                if (!ba || [[f[@"itag"] description] isEqualToString:@"140"]) ba = f;
+            // the bot check: each player with a fresh visitor id until one gives H.264 + AAC
+            bv = ba = nil;
+            for (NSNumber *cn in @[ @101, @5, @3 ]) {
+                NSString *cua = nil;
+                NSDictionary *bj = TRBotCheckPlayerWith(vid, [cn intValue], &cua);
+                if (bj && TRPickAV(bj, maxH, &bv, &ba)) { ua = cua; break; }
+                bv = ba = nil;
             }
         }
         if (!bv || !ba) { if (why) *why = @"no H.264 stream"; return nil; }
-        NSString *m = TRHLSRemuxCreate(@[ bv ], ba, @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15", nil, why);
+        NSString *m = TRHLSRemuxCreate(@[ bv ], ba, ua, nil, why);
         NSLog(@"[TubeReplacer] route HD: %@ %@p -> %@", vid, bv[@"height"], m ?: (why ? *why : @"?"));
+        if (TRMuxLogHook) TRMuxLogHook([NSString stringWithFormat:@"local stream %@: %@x%@ itag %@ (asked %dp) -> %@", vid, bv[@"width"], bv[@"height"], bv[@"itag"], maxH, m ? @"ready" : (why ? *why : @"?")]);
         return m;
     } @catch (NSException *e) { if (why) *why = [e reason]; }
     return nil;
 }
 NSString *TRHLSRemuxCreate(NSArray *videos, NSDictionary *audio, NSString *ua, NSArray **okIndexes, NSString **why);
+
+static NSString *TRRouteHLS(NSString *vid, int rq) {
+    static NSMutableDictionary *hd = nil, *hdAt = nil;
+    static dispatch_once_t ho; dispatch_once(&ho, ^{ hd = [[NSMutableDictionary alloc] init]; hdAt = [[NSMutableDictionary alloc] init]; });
+    NSString *master = nil;
+    NSString *hk = [NSString stringWithFormat:@"%@|%d", vid, rq];
+    @synchronized (hd) { if (hd[hk] && [[NSDate date] timeIntervalSinceDate:hdAt[hk]] < 3 * 3600) master = [[hd[hk] retain] autorelease]; }
+    if (!master) {
+        NSString *w = nil;
+        master = TRVisionHLS(vid, rq, &w);
+        if (master) @synchronized (hd) { hd[hk] = master; hdAt[hk] = [NSDate date]; if ([hd count] > 48) { [hd removeAllObjects]; [hdAt removeAllObjects]; } }
+        if (TRMuxLogHook) TRMuxLogHook([NSString stringWithFormat:@"route %@ %dp -> %@", vid, rq, master ? master : (w ?: @"no local stream")]);
+    }
+    return master;
+}
 
 @interface TRMuxConnection : TRHTTPConnection
 @end
@@ -1196,17 +1352,13 @@ static NSMutableArray *gPlanOrder = nil;
         static dispatch_once_t ro;
         dispatch_once(&ro, ^{ routes = [[NSMutableDictionary alloc] init]; stamps = [[NSMutableDictionary alloc] init]; routeLock = [[NSObject alloc] init]; });
         NSString *vid = name;
-        if (gTRRouteQuality != 360) {
-            // HD (the setting for other apps): the route points the player at the local HLS stream
-            static NSMutableDictionary *hd = nil, *hdAt = nil;
-            static dispatch_once_t ho; dispatch_once(&ho, ^{ hd = [[NSMutableDictionary alloc] init]; hdAt = [[NSMutableDictionary alloc] init]; });
-            NSString *master = nil;
-            @synchronized (hd) { if (hd[vid] && [[NSDate date] timeIntervalSinceDate:hdAt[vid]] < 3 * 3600) master = hd[vid]; }
-            if (!master) {
-                NSString *w = nil;
-                master = TRVisionHLS(vid, gTRRouteQuality, &w);
-                if (master) @synchronized (hd) { hd[vid] = master; hdAt[vid] = [NSDate date]; if ([hd count] > 24) { [hd removeAllObjects]; [hdAt removeAllObjects]; } }
-            }
+        // the quality: "trq=<height>" in the link (one link per quality in the clients' stream lists); none = 720
+        int rq = 720;
+        { NSRange qr = [path rangeOfString:@"trq="]; if (qr.location != NSNotFound) rq = [[path substringFromIndex:qr.location + 4] intValue]; }
+        if (rq <= 0) rq = 720;
+        if (rq != 360) {
+            // another quality than the plain 360p file: the route points the player at a local HLS stream of that height
+            NSString *master = TRRouteHLS(vid, rq);
             if (master) return [[[TRMuxReplyResponse alloc] initWithReply:@{ @"status": @302, @"location": master, @"type": @"text/plain" }] autorelease];
         }
         TRProxySrc *src = nil;
@@ -1231,6 +1383,11 @@ static NSMutableArray *gPlanOrder = nil;
             }
         }
         if (TRMuxLogHook) TRMuxLogHook([NSString stringWithFormat:@"stream %@ -> %@", vid, src ? [NSString stringWithFormat:@"%llu bytes", (unsigned long long)src->total] : @"could not resolve"]);
+        if (!src && rq == 360) {
+            // no plain 360p file (YouTube gives most players only separate video and audio now): a local 360p stream
+            NSString *master = TRRouteHLS(vid, 360);
+            if (master) return [[[TRMuxReplyResponse alloc] initWithReply:@{ @"status": @302, @"location": master, @"type": @"text/plain" }] autorelease];
+        }
         if (!src) { NSLog(@"[TubeReplacer] route: could not resolve a stream for %@", vid); return nil; }
         return [[[TRProxyResponse alloc] initWithSrc:src connection:self] autorelease];
     }
@@ -1409,6 +1566,10 @@ NSString *TRStreamRouteURL(NSString *vid) {
     if (!EnsureServer() || ![vid length]) return nil;
     return [NSString stringWithFormat:@"http://127.0.0.1:%u/r/%@.mp4", gPort, vid];
 }
+NSString *TRStreamRouteURLForHeight(NSString *vid, int height) {
+    NSString *u = TRStreamRouteURL(vid);
+    return (u && height > 0) ? [u stringByAppendingFormat:@"?trq=%d", height] : u;
+}
 
 void TRSetProxyHandler(NSDictionary *(^h)(NSString *method, NSString *url, NSDictionary *headers, NSData *body)) {
     [gProxyHandler release];
@@ -1433,7 +1594,7 @@ NSString *TRHLSRemuxCreate(NSArray *videos, NSDictionary *audio, NSString *ua, N
     a->bitrate = [audio[@"bitrate"] intValue];
     TRHLSSet *set = [[[TRHLSSet alloc] init] autorelease];
     set->audio = [a retain]; set->videos = [[NSMutableArray alloc] init];
-    set->segCache = [[NSCache alloc] init]; [set->segCache setTotalCostLimit:24 * 1024 * 1024];
+    set->segCache = [[NSCache alloc] init]; [set->segCache setTotalCostLimit:40 * 1024 * 1024];
     // the renditions' indexes in parallel (one small range request each)
     NSUInteger nvid = [videos count];
     NSMutableArray *loaded = [NSMutableArray array];

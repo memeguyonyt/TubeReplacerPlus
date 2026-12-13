@@ -7,18 +7,33 @@ static NSDictionary *TRCReply(NSInteger status, NSString *type, NSString *body) 
 
 static NSString *const kMP4Type = @"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"";
 
-static NSString *TRCStreamMap(NSString *route) {
+// every quality the video has (up to 1080p), best first: 360p is the plain stream, the others local HLS streams of that height
+static NSArray *TRCQualities(NSDictionary *s) {
+    static NSArray *all = nil;
+    if (!all) all = [@[ @[@1080, @37, @"hd1080", @"1920x1080"], @[@720, @22, @"hd720", @"1280x720"], @[@480, @59, @"large", @"854x480"],
+                        @[@360, @18, @"medium", @"640x360"], @[@240, @36, @"small", @"426x240"], @[@144, @17, @"tiny", @"256x144"] ] retain];
+    int maxh = [s[@"maxh"] intValue] ?: 720;
+    NSMutableArray *o = [NSMutableArray array];
+    for (NSArray *q in all) if ([q[0] intValue] <= MAX(maxh, 360)) [o addObject:q];
+    return o;
+}
+static NSString *TRCFmtList(NSDictionary *s) {
+    NSMutableArray *o = [NSMutableArray array];
+    for (NSArray *q in TRCQualities(s)) [o addObject:[NSString stringWithFormat:@"%@/%@/9/0/115", q[1], q[3]]];
+    return [o componentsJoinedByString:@","];
+}
+static NSString *TRCStreamMap(NSString *vid, NSDictionary *s) {
     // ProTube takes the plain type (as the TubeRepair server sends it); the codec list is for the clients that check it
     NSString *type = [[[NSBundle mainBundle] bundleIdentifier] hasPrefix:@"de.j-gessner."] ? @"video/mp4" : kMP4Type;
-    NSString *entry = [NSString stringWithFormat:@"url=%@&itag=18&type=%@&quality=medium&fallback_host=r1.googlevideo.com", TRCURLEncode(route), TRCURLEncode(type)];
-    if ([[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.wli.PreWatch"]) {
-        // PreWatch keys its stream list by quality (tiny/small/medium/hd720 -> 144p/240p/360p/720p) and looks up "240p" first: crashes when it is missing
-        NSMutableArray *all = [NSMutableArray arrayWithObject:entry];
-        for (NSArray *q in @[ @[@"36", @"small"], @[@"17", @"tiny"], @[@"22", @"hd720"] ])
-            [all addObject:[NSString stringWithFormat:@"url=%@&itag=%@&type=%@&quality=%@&fallback_host=r1.googlevideo.com", TRCURLEncode(route), q[0], TRCURLEncode(type), q[1]]];
-        return [all componentsJoinedByString:@","];
+    if (s[@"hls"]) // a live stream (or only the iOS client's stream list): the one entry
+        return [NSString stringWithFormat:@"url=%@&itag=18&type=%@&quality=medium&fallback_host=r1.googlevideo.com", TRCURLEncode(s[@"hls"]), TRCURLEncode(type)];
+    NSMutableArray *all = [NSMutableArray array];
+    for (NSArray *q in TRCQualities(s)) {
+        int h = [q[0] intValue];
+        NSString *route = TRCRouteURLFor(vid, h, [q[1] intValue]);
+        if (route) [all addObject:[NSString stringWithFormat:@"url=%@&itag=%@&type=%@&quality=%@&fallback_host=r1.googlevideo.com", TRCURLEncode(route), q[1], TRCURLEncode(type), q[2]]];
     }
-    return entry;
+    return [all componentsJoinedByString:@","];
 }
 
 NSDictionary *TRCHandleVideoInfo(NSURL *url) {
@@ -27,7 +42,7 @@ NSDictionary *TRCHandleVideoInfo(NSURL *url) {
     if (![vid length]) return TRCReply(200, @"application/x-www-form-urlencoded", @"status=fail&errorcode=2&reason=Invalid+parameters.");
     TRCLog(@"get_video_info %@", vid);
     NSDictionary *s = TRCStreamFor(vid);
-    NSString *route = s[@"hls"] ?: (s[@"url"] ? TRCRouteURL(vid) : nil);
+    NSString *route = s[@"hls"] ?: ((s[@"url"] || s[@"local"]) ? TRCRouteURL(vid) : nil);
     if (!route) {
         NSString *why = s[@"error"] ?: @"This video is not available.";
         return TRCReply(200, @"application/x-www-form-urlencoded", [NSString stringWithFormat:@"status=fail&errorcode=150&reason=%@", TRCURLEncode(why)]);
@@ -39,9 +54,10 @@ NSDictionary *TRCHandleVideoInfo(NSURL *url) {
     [o appendFormat:@"&thumbnail_url=%@&iurl=%@", TRCURLEncode(TRCThumb(vid, @"default")), TRCURLEncode(TRCThumb(vid, @"hqdefault"))];
     NSArray *kw = s[@"keywords"];
     if ([kw count]) [o appendFormat:@"&keywords=%@", TRCURLEncode([kw componentsJoinedByString:@","])];
-    [o appendFormat:@"&url_encoded_fmt_stream_map=%@", TRCURLEncode(TRCStreamMap(route))];
+    [o appendFormat:@"&url_encoded_fmt_stream_map=%@", TRCURLEncode(TRCStreamMap(vid, s))];
     if (s[@"hls"]) [o appendFormat:@"&hlsvp=%@&live_playback=1&ptk=trc&livestream=1", TRCURLEncode(s[@"hls"])];
-    [o appendString:@"&fmt_list=18%2F640x360%2F9%2F0%2F115&allow_embed=1&use_cipher_signature=False&no_get_video_log=1&token=trc&plid=trc"];
+    [o appendFormat:@"&fmt_list=%@", TRCURLEncode(TRCFmtList(s))];
+    [o appendString:@"&allow_embed=1&use_cipher_signature=False&no_get_video_log=1&token=trc&plid=trc"];
     TRCLog(@"get_video_info reply: %@", [o length] > 900 ? [o substringToIndex:900] : o);
     return TRCReply(200, @"application/x-www-form-urlencoded", o);
 }
@@ -50,7 +66,7 @@ NSDictionary *TRCHandleGetVideo(NSURL *url) {
     NSString *vid = TRCQueryOf(url, nil)[@"video_id"];
     if (![vid length]) return nil;
     NSDictionary *s = TRCStreamFor(vid);
-    if (!s[@"url"] && !s[@"hls"]) return TRCReply(404, @"text/plain", s[@"error"] ?: @"not available");
+    if (!s[@"url"] && !s[@"hls"] && !s[@"local"]) return TRCReply(404, @"text/plain", s[@"error"] ?: @"not available");
     return @{ @"status": @302, @"type": @"text/plain", @"body": [NSData data], @"location": s[@"hls"] ?: TRCRouteURL(vid) };
 }
 
@@ -62,14 +78,14 @@ NSDictionary *TRCHandleWatchPage(NSURL *url) {
     if (![vid length]) return nil;
     TRCLog(@"watch page %@", vid);
     NSDictionary *s = TRCStreamFor(vid);
-    NSString *route = s[@"hls"] ?: (s[@"url"] ? TRCRouteURL(vid) : nil);
+    NSString *route = s[@"hls"] ?: ((s[@"url"] || s[@"local"]) ? TRCRouteURL(vid) : nil);
     NSString *title = s[@"title"] ?: @"";
     NSMutableDictionary *args = [NSMutableDictionary dictionary];
     args[@"video_id"] = vid; args[@"t"] = @"trc"; args[@"token"] = @"trc"; args[@"title"] = title; args[@"author"] = s[@"author"] ?: @"";
     args[@"length_seconds"] = [s[@"seconds"] description] ?: @"0"; args[@"view_count"] = [s[@"views"] description] ?: @"0";
     args[@"thumbnail_url"] = TRCThumb(vid, @"default");
     BOOL noMap = [[[NSBundle mainBundle] bundleIdentifier] hasPrefix:@"com.mobixus."]; // these apps decipher a map found in the page with their own (dead) scripts; without it they use get_video_info
-    if (route && !noMap) { args[@"url_encoded_fmt_stream_map"] = TRCStreamMap(route); args[@"fmt_list"] = @"18/640x360/9/0/115"; args[@"adaptive_fmts"] = @""; if (s[@"hls"]) { args[@"hlsvp"] = s[@"hls"]; args[@"live_playback"] = @"1"; } }
+    if (route && !noMap) { args[@"url_encoded_fmt_stream_map"] = TRCStreamMap(vid, s); args[@"fmt_list"] = TRCFmtList(s); args[@"adaptive_fmts"] = @""; if (s[@"hls"]) { args[@"hlsvp"] = s[@"hls"]; args[@"live_playback"] = @"1"; } }
     else if (!route) args[@"reason"] = s[@"error"] ?: @"This video is not available.";
     NSString *cfg = TRCJSONString(@{ @"args": args, @"assets": @{}, @"attrs": @{}, @"params": @{}, @"url": @"" });
     cfg = [cfg stringByReplacingOccurrencesOfString:@"</" withString:@"<\\/"];

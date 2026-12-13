@@ -428,6 +428,26 @@ static NSURL *TRCResolveStream(NSString *vid) {
         // those are turned down (bot check) on some setups: the visionOS client's 360p video + audio, joined on this device
         // into a local HLS stream (what the HD setting uses; the classic player plays HLS)
         if (!url) { url = TRCHDStream(vid, 360); if (url) NSLog(@"[TubeReplacerClassic] stream for %@ through the local 360p stream", vid); }
+        if (!url) {
+            // "Sign in to confirm you're not a bot": an anonymous visitor id, then the Android / iOS / visionOS / TV players with it
+            // (the YouTube app tweak's way); the chosen quality as a local HLS stream, else the plain 360p video through the local proxy
+            NSString *w = nil;
+            NSString *m = TRVisionHLS(vid, TRCWantedHeight(), &w);
+            if (m) url = [NSURL URLWithString:m];
+            if (!url) {
+                NSString *ua = nil;
+                NSDictionary *j = TRBotCheckPlayer(vid, &ua);
+                NSDictionary *pick = nil;
+                for (NSDictionary *f in [TRJSONUtils arrayFromJSON:j keyPath:@"streamingData.formats"] ?: @[]) {
+                    if (![f isKindOfClass:[NSDictionary class]] || ![f[@"url"] length] || [[f[@"mimeType"] description] rangeOfString:@"avc1"].location == NSNotFound) continue;
+                    if (!pick || [[f[@"itag"] description] isEqualToString:@"18"]) pick = f;
+                }
+                NSString *p = pick ? TRProxyStream(pick[@"url"], ua, [pick[@"contentLength"] longLongValue], [@"classic/" stringByAppendingString:vid], nil) : nil;
+                if (!p) p = [TRJSONUtils stringFromJSON:j keyPath:@"streamingData.hlsManifestUrl"];
+                if (p) url = [NSURL URLWithString:p];
+            }
+            NSLog(@"[TubeReplacerClassic] bot check fallback for %@ -> %@", vid, url ?: (id)(w ?: @"nothing"));
+        }
     }
     if (url) {
         NSLog(@"[TubeReplacerClassic] stream for %@ -> %@", vid, url);
