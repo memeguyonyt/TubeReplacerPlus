@@ -301,7 +301,9 @@ static void TRCPatchInfoPlist(void) {
 extern void (*TRMuxLogHook)(NSString *);
 static void TRCMuxLog(NSString *line) { TRCLog(@"%@", line); }
 
+#import "../common/TRProcess.h"
 __attribute__((constructor)) static void TRCInit(void) {
+    if (!TRIsAppProcess()) return; // never hook CFNetwork / NSBundle in a daemon or SpringBoard
     @autoreleasepool {
         NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
         TRCLog(@"loaded in %@", bid);

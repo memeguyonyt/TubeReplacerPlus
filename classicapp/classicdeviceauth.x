@@ -60,3 +60,8 @@ static void TRCGrantDeviceToken(YTDeviceAuthenticator *self_) {
 - (BOOL)isWaitingForAuthentication { return NO; }
 
 %end
+
+%ctor {
+    if (kCFCoreFoundationVersionNumber >= 847.20) return;   // iOS 7 and newer: the classic app does not exist there
+    %init;
+}

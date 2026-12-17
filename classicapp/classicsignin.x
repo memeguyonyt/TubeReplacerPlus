@@ -90,8 +90,19 @@
 %hook YTContentView
 
 - (void)_signIn {
-    NSLog(@"[TubeReplacerClassic] sign-in: YTContentView _signIn (signed in=%d)", TRCSignedIn());
-    if (TRCSignedIn()) { TRCApplySignedInState(); return; }
+    // signed in: hand the account to the app once. Handing it over posts the "did authenticate" notification, and the iPad
+    // app answers that with _signIn again: without this guard that went round ~170 times a second until the stack ran out
+    // (Favorites crash, issue #8).
+    static NSTimeInterval lastApply = 0;
+    static int logged = 0;
+    if (logged++ < 6) NSLog(@"[TubeReplacerClassic] sign-in: YTContentView _signIn (signed in=%d)", TRCSignedIn());
+    if (TRCSignedIn()) {
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (gTRCApplyingState || now - lastApply < 3) return;
+        lastApply = now;
+        TRCApplySignedInState();
+        return;
+    }
     TRCPresentSignIn();
 }
 
@@ -108,7 +119,8 @@
 }
 
 - (void)_didAuthenticateAccount:(id)account {
-    NSLog(@"[TubeReplacerClassic] sign-in: YTContentView _didAuthenticateAccount: %@ (signed in=%d)", account, TRCSignedIn());
+    static int logged = 0;
+    if (logged++ < 6) NSLog(@"[TubeReplacerClassic] sign-in: YTContentView _didAuthenticateAccount: %@ (signed in=%d)", account, TRCSignedIn());
     %orig;
 }
 
@@ -210,7 +222,13 @@ static void TRCAppClearedAccount(NSString *how) {
 // Google's sign-in page in the popup: the same helpers the YouTube app's sign-in uses (its botguard frame is served
 // locally, and an app-style user agent so the page treats the web view as an app's sign-in)
 #import "../common/challengesolver/TRChallengeSolverPolyfillProtocol.h"
+#import "../common/TRProcess.h"
 %ctor {
+    // iOS 7 and newer: nothing to do (the code check replaces the CoreFoundationVersion filter of 2.0.676, which kept the
+    // plug-in from loading at all on some iOS 6 devices, issue #8)
+    if (kCFCoreFoundationVersionNumber >= 847.20) return;
+    %init;
+    if (!TRIsAppProcess()) return;
     [NSURLProtocol registerClass:[TRChallengeSolverPolyfillProtocol class]];
     NSString *ua = [NSString stringWithFormat:@"%@/%@ (%@; U; CPU %@ %@ like Mac OS X; %@)",
         [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleIdentifier"],

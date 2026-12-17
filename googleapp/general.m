@@ -159,49 +159,26 @@ bool PreferencesBoolValue(NSDictionary* preferences, NSString *key, bool default
 
 
 #undef NSLog
+#import "../common/TRFileLog.h"
+static TRFileLogState *gTRLogState = NULL;
 void TRLogf(NSString *format, ...) {
     va_list args; va_start(args, format);
     NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
-    NSLog(@"%@", msg);
+    TRSyslogLine(msg);
     @try {
-        // Apps are sandboxed, so try every location we might be allowed to write to:
-        // the app's own Documents folder (reachable with iFile/Filza under /var/mobile/Applications/<id>/Documents),
-        // then the shared locations.
-        static NSArray *paths = nil;
-        static NSObject *lock = nil;
+        static TRFileLogState *st = NULL;
         static dispatch_once_t once;
-        dispatch_once(&once, ^{
-            lock = [[NSObject alloc] init];
-            NSMutableArray *p = [NSMutableArray array];
-            NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-            if ([docs count]) [p addObject:[docs[0] stringByAppendingPathComponent:@"TubeReplacer.log"]];
-            [p addObject:@"/var/mobile/Documents/TubeReplacer.log"];
-            [p addObject:@"/var/mobile/TubeReplacer.log"];
-            [p addObject:@"/var/tmp/TubeReplacer.log"];
-            [p addObject:[NSTemporaryDirectory() stringByAppendingPathComponent:@"TubeReplacer.log"]];
-            paths = [p retain];
-        });
-        NSString *rep = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"] ?: @"?";
-        NSString *app = version() ?: rep;
-        if (![rep isEqualToString:app]) app = [NSString stringWithFormat:@"%@, reported as %@", app, rep]; // a version spoofer is active
+        dispatch_once(&once, ^{ st = TRFileLogSetup(@"TubeReplacer.log", @[@"/var/mobile/Documents", @"/var/mobile", @"/var/tmp"], 300000); });
+        static NSString *app = nil;
+        if (!app) { NSString *rep = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"] ?: @"?"; NSString *v = version() ?: rep; app = [([rep isEqualToString:v] ? v : [NSString stringWithFormat:@"%@, reported as %@", v, rep]) copy]; }
         NSData *line = [[NSString stringWithFormat:@"%@ [%@] %@\n", [NSDate date], app, msg] dataUsingEncoding:NSUTF8StringEncoding];
-        @synchronized (lock) {
-            NSFileManager *fm = [NSFileManager defaultManager];
-            for (NSString *path in paths) {
-                NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
-                if ([attrs fileSize] > 300000) [fm removeItemAtPath:path error:nil];
-                if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
-                NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-                if (!fh) continue;
-                [fh seekToEndOfFile];
-                [fh writeData:line];
-                [fh closeFile];
-            }
-        }
+        TRFileLogAppend(st, line);
+        gTRLogState = st;
     } @catch (NSException *e) {}
     [msg release];
 }
+void TRLogFlushNow(void) { TRFileLogFlushNow(gTRLogState); }
 
 NSString *URLDecode(NSString *string) {
     if (!string) return nil;

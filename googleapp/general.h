@@ -21,5 +21,6 @@ bool PreferencesBoolValue(NSDictionary* preferences, NSString *key, bool default
 // File logging: everything the tweak NSLogs is also appended to
 // /var/mobile/Documents/TubeReplacer.log (trimmed at ~400 KB) so failures can be sent back for diagnosis.
 void TRLogf(NSString *format, ...) NS_FORMAT_FUNCTION(1,2);
+void TRLogFlushNow(void); // write the buffered log lines now
 #define NSLog(...) TRLogf(__VA_ARGS__)
 NSString *URLDecode(NSString *string);

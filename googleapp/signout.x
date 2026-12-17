@@ -230,7 +230,16 @@ static void TRForgetNow(id ident, const char *why) {
 %end
 %hook YTGaiaIdentityService
 -(void)removeGoogleAccountFromDevice:(id)a { NSLog(@"[TubeReplacer] sign-out: removeGoogleAccountFromDevice"); %orig; TRSignOutEverywhere(YES); }
--(void)forceSignOutDueToError:(id)e googleID:(id)g { NSLog(@"[TubeReplacer] sign-out: forceSignOutDueToError"); TRClearAccountState(); %orig; }
+// The app signs the account out by itself when a token refresh fails (13.x does this on launch: the sign-in tokens these apps
+// get are not the kind its refresh expects), which forgot the account on every relaunch. Only a sign-out the person asked
+// for goes through; the requests are signed in by the tweak's own cookies anyway.
+-(void)forceSignOutDueToError:(id)e googleID:(id)g {
+    if (TRRemovingNow()) { NSLog(@"[TubeReplacer] sign-out: forceSignOutDueToError while signing out"); TRClearAccountState(); %orig; return; }
+    NSLog(@"[TubeReplacer] sign-out: the app wanted to sign the account out after an error (%@): kept signed in", [e respondsToSelector:@selector(localizedDescription)] ? [e localizedDescription] : e);
+}
+-(void)accessTokenRefreshFailed:(id)note {
+    static int n = 0; if (n++ < 3) NSLog(@"[TubeReplacer] sign-out: token refresh failed (ignored, kept signed in)");
+}
 %end
 %hook YTInlineSignInController
 -(void)removeAccountFromDeviceForTransaction:(id)t { NSLog(@"[TubeReplacer] sign-out: removeAccountFromDeviceForTransaction"); %orig; TRSignOutEverywhere(YES); }

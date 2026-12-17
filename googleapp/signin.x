@@ -1306,7 +1306,9 @@ done:
 
 %end
 
+#import "../common/TRProcess.h"
 %ctor {
+  if (!TRIsAppProcess()) return;
   NSString *userAgent = [NSString stringWithFormat:@"%@/%@ (%@; U; CPU %@ %@ like Mac OS X; %@)",
     [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleIdentifier"],
     [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"],
@@ -1514,6 +1516,7 @@ static void TRInjectSignInPolyfills(UIWebView *wv, NSString *why) {
 %end
 %end
 %ctor {
+    if (!TRIsAppProcess()) return;
     %init; // the file's ungrouped hooks (initialized implicitly before this %ctor existed)
     Class wv = NSClassFromString(@"UIWebView");
     if ([wv instancesRespondToSelector:@selector(webView:didCommitLoadForFrame:)] && [wv instancesRespondToSelector:@selector(webView:didFinishLoadForFrame:)]

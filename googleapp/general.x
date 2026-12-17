@@ -346,6 +346,54 @@ static BOOL TRSheetOutlined(void) {
     NSArray *p = [version() componentsSeparatedByString:@"."];
     return [p count] > 1 && [p[1] intValue] >= 46;
 }
+// the Material "repeat one" picture (16.x has no loop icon of its own to draw): drawn from its 24x24 outline
+static UIImage *TRSheetLoopIcon(void) {
+    static UIImage *img = nil;
+    if (img) return img;
+    @try {
+        CGFloat sz = 24;
+        UIGraphicsBeginImageContextWithOptions(CGSizeMake(sz, sz), NO, 0);
+        UIBezierPath *p = [UIBezierPath bezierPath];
+        // top arrow: M7 7h10v3l4-4-4-4v3H5v6h2V7z
+        [p moveToPoint:CGPointMake(7, 7)]; [p addLineToPoint:CGPointMake(17, 7)]; [p addLineToPoint:CGPointMake(17, 10)];
+        [p addLineToPoint:CGPointMake(21, 6)]; [p addLineToPoint:CGPointMake(17, 2)]; [p addLineToPoint:CGPointMake(17, 5)];
+        [p addLineToPoint:CGPointMake(5, 5)]; [p addLineToPoint:CGPointMake(5, 11)]; [p addLineToPoint:CGPointMake(7, 11)]; [p closePath];
+        // bottom arrow: M17 17H7v-3l-4 4 4 4v-3h12v-6h-2v4z
+        [p moveToPoint:CGPointMake(17, 17)]; [p addLineToPoint:CGPointMake(7, 17)]; [p addLineToPoint:CGPointMake(7, 14)];
+        [p addLineToPoint:CGPointMake(3, 18)]; [p addLineToPoint:CGPointMake(7, 22)]; [p addLineToPoint:CGPointMake(7, 19)];
+        [p addLineToPoint:CGPointMake(19, 19)]; [p addLineToPoint:CGPointMake(19, 13)]; [p addLineToPoint:CGPointMake(17, 13)]; [p closePath];
+        // the 1: M13 15V9h-1l-2 1v1h1.5v4H13z
+        [p moveToPoint:CGPointMake(13, 15)]; [p addLineToPoint:CGPointMake(13, 9)]; [p addLineToPoint:CGPointMake(12, 9)];
+        [p addLineToPoint:CGPointMake(10, 10)]; [p addLineToPoint:CGPointMake(10, 11)]; [p addLineToPoint:CGPointMake(11.5, 11)];
+        [p addLineToPoint:CGPointMake(11.5, 15)]; [p closePath];
+        [[UIColor colorWithWhite:0.38 alpha:1] setFill];
+        [p fill];
+        UIImage *im = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        img = [im retain];
+    } @catch (NSException *e) {}
+    return img;
+}
+static BOOL gTRLoopOn = NO;   // "Loop video" from the player menu (16.x+)
+static int TRSheetIconValue(NSArray *names) {
+    @try {
+        Class ic = NSClassFromString(@"YTIIcon");
+        id desc = [ic respondsToSelector:@selector(descriptor)] ? [ic performSelector:@selector(descriptor)] : nil;
+        id fld = [desc respondsToSelector:@selector(fieldWithName:)] ? [desc performSelector:@selector(fieldWithName:) withObject:@"iconType"] : nil;
+        id ed = [fld respondsToSelector:@selector(enumDescriptor)] ? [fld performSelector:@selector(enumDescriptor)] : nil;
+        unsigned cnt = [ed respondsToSelector:@selector(enumNameCount)] ? ((unsigned (*)(id, SEL))objc_msgSend)(ed, @selector(enumNameCount)) : 0;
+        for (NSString *cand in names) {
+            NSMutableString *camel = [NSMutableString string];
+            for (NSString *w in [[cand lowercaseString] componentsSeparatedByString:@"_"]) if ([w length]) [camel appendString:[w capitalizedString]];
+            for (unsigned i = 0; i < cnt; i++) {
+                NSString *nm = ((id (*)(id, SEL, unsigned))objc_msgSend)(ed, @selector(getEnumNameForIndex:), i);
+                if (![nm hasSuffix:[@"_" stringByAppendingString:camel]]) continue;
+                int t = 0; if (((BOOL (*)(id, SEL, int *, id))objc_msgSend)(ed, @selector(getValue:forEnumName:), &t, nm) && t) return t;
+            }
+        }
+    } @catch (NSException *e) {}
+    return 0;
+}
 static UIImage *TRSheetOutlinedIcon(NSArray *names) {
     if (!TRSheetOutlined()) return nil;
     @try {
@@ -411,6 +459,17 @@ static NSString *gTRSheetQuality = nil;
     } @catch (NSException *e) {}
 }
 %end
+%hook YTVideoQualitySwitchRedesignedController
+- (void)setSelectedVideoQualitySetting:(NSInteger)setting withQualityLabel:(id)label toastEnabled:(BOOL)toast {
+    %orig;
+    @try {
+        NSString *l = [label isKindOfClass:[NSString class]] ? label : nil;
+        NSString *t = l;
+        static int lg = 0; if (lg++ < 4) NSLog(@"[TubeReplacer] player sheet: quality setting %ld label %@", (long)setting, l ?: @"-");
+        if ([t length]) { [gTRSheetQuality release]; gTRSheetQuality = [t copy]; }
+    } @catch (NSException *e) {}
+}
+%end
 static UIViewController *TRSheetPlayerVC(UIViewController *vc) {
     Class pc = NSClassFromString(@"YTPlayerViewController");
     for (UIViewController *p = vc; p; p = [p parentViewController]) if (pc && [p isKindOfClass:pc]) return p;
@@ -420,6 +479,15 @@ static UIViewController *TRSheetPlayerVC(UIViewController *vc) {
 }
 
 static char kTRSheetOwnerKey;
+// iPad: the sheets a row opens (quality, captions, speed ...) pop from the same ⋮ button as the menu, not from the hidden
+// old menu's buttons on the left
+static UIView *gTRSheetAnchor = nil;
+static NSTimeInterval gTRSheetRowAt = 0;
+static UIView *TRSheetSubAnchor(void) {
+    if (!gTRSheetAnchor || ![gTRSheetAnchor window]) return nil;
+    if ([NSDate timeIntervalSinceReferenceDate] - gTRSheetRowAt > 3) return nil;
+    return gTRSheetAnchor;
+}
 // the player waits for the grid it thinks it opened to close (its overflowMenuWillDismiss) before it takes taps again:
 // tell it when the sheet has gone, however it went (a row, a tap outside)
 static void TRSheetRestore(id sheet) {
@@ -437,9 +505,93 @@ static void TRSheetRestore(id sheet) {
     });
 }
 %hook YTActionSheetController
+- (void)presentFromView:(UIView *)v animated:(BOOL)a completion:(id)c {
+    UIView *an = [[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad && !objc_getAssociatedObject(self, &kTRSheetOwnerKey) ? TRSheetSubAnchor() : nil;
+    if (an && an != v) { NSLog(@"[TubeReplacer] player sheet: sub-menu moved to the ⋮ button (was %@)", NSStringFromClass([v class])); %orig(an, a, c); return; }
+    %orig;
+}
+- (void)presentFromViewController:(UIViewController *)vc animated:(BOOL)a completion:(id)c {
+    UIView *an = [[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad && !objc_getAssociatedObject(self, &kTRSheetOwnerKey) ? TRSheetSubAnchor() : nil;
+    if (an && ![self respondsToSelector:@selector(presentFromView:animated:completion:)] && [self respondsToSelector:@selector(setSourceView:)]) {
+        NSLog(@"[TubeReplacer] player sheet: sub-menu moved to the ⋮ button (source view)");
+        [self performSelector:@selector(setSourceView:) withObject:an];
+        %orig; return;
+    }
+    if (an && [self respondsToSelector:@selector(presentFromView:animated:completion:)]) { NSLog(@"[TubeReplacer] player sheet: sub-menu moved to the ⋮ button"); ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(self, @selector(presentFromView:animated:completion:), an, a, c); return; }
+    %orig;
+}
 - (void)bottomSheetControllerDidCancel:(id)c { %orig; TRSheetRestore(self); }
 - (void)popoverViewControllerDidCancel:(id)c { %orig; TRSheetRestore(self); }
 - (void)dismissWithAction:(id)a animated:(BOOL)anim completion:(id)done { %orig; TRSheetRestore(self); }
+%end
+
+// 16.x home: the Explore pill. The app leaves its icon view empty (no picture for the icon it is sent): draw the compass ourselves
+%hook YTChipCloudChipView
+- (void)layoutSubviews {
+    %orig;
+    if (majorVersion() < 16) return;
+    @try {
+        BOOL ex = [self respondsToSelector:@selector(isExploreLauncherChip)] && ((BOOL (*)(id, SEL))objc_msgSend)(self, @selector(isExploreLauncherChip));
+        if (!ex) return;
+        Ivar iv = class_getInstanceVariable(object_getClass(self), "_iconView");
+        Ivar lv = class_getInstanceVariable(object_getClass(self), "_titleLabel");
+        UIImageView *icon = iv ? object_getIvar(self, iv) : nil;
+        UIView *lab = lv ? object_getIvar(self, lv) : nil;
+        if (![lab isKindOfClass:[UIView class]]) return;
+        if (![icon isKindOfClass:[UIImageView class]]) {
+            icon = [[[UIImageView alloc] init] autorelease];
+            [icon setTag:0x7E5C1];
+            UIView *old = [(UIView *)self viewWithTag:0x7E5C1]; if (old) icon = (UIImageView *)old; else [(UIView *)self addSubview:icon];
+        }
+        if (![icon image] || [icon tag] == 0x7E5C1) {
+            static UIImage *img = nil;
+            if (!img) img = [[(TRSheetOutlinedIcon(@[@"EXPLORE", @"TAB_EXPLORE", @"EXPLORE_DESTINATION"]) ?: TRSheetYTIcon(TRSheetIconValue(@[@"EXPLORE", @"TAB_EXPLORE"]))) imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate] retain];
+            if (!img) return;
+            [icon setImage:img];
+            UIColor *tc = [lab respondsToSelector:@selector(textColor)] ? [(id)lab textColor] : nil;
+            [icon setTintColor:tc ?: [UIColor whiteColor]];
+            [icon setContentMode:UIViewContentModeScaleAspectFit];
+        }
+        CGRect lf = [lab frame];
+        CGFloat sz = 20, gap = 6;
+        if ([icon isHidden]) [icon setHidden:NO];
+        CGRect f = CGRectMake(CGRectGetMinX(lf) - gap - sz, CGRectGetMidY(lf) - sz / 2, sz, sz);
+        if (f.origin.x < 6) { lf.origin.x += 6 - f.origin.x; [lab setFrame:lf]; f.origin.x = 6; }
+        [icon setFrame:f];
+        static int n = 0; if (n++ < 2) NSLog(@"[TubeReplacer] explore chip: compass drawn at %@", NSStringFromCGRect(f));
+    } @catch (NSException *e) {}
+}
+%end
+
+// "Loop video": back to the start just before the end (before the app's own end-of-video autoplay starts)
+%hook YTPlayerViewController
+- (void)singleVideo:(id)video currentVideoTimeDidChange:(id)t {
+    %orig;
+    if (!gTRLoopOn || majorVersion() < 16) return;
+    @try {
+        double total = [self respondsToSelector:@selector(currentVideoTotalMediaTime)] ? ((double (*)(id, SEL))objc_msgSend)(self, @selector(currentVideoTotalMediaTime)) : 0;
+        double cur = [self respondsToSelector:@selector(currentVideoMediaTime)] ? ((double (*)(id, SEL))objc_msgSend)(self, @selector(currentVideoMediaTime)) : 0;
+        if (total < 2 || cur < total - 0.6) return;
+        id av = [self respondsToSelector:@selector(activeVideo)] ? [self performSelector:@selector(activeVideo)] : nil;
+        if ([av respondsToSelector:@selector(seekToTime:seekSource:)]) ((void (*)(id, SEL, double, int))objc_msgSend)(av, @selector(seekToTime:seekSource:), 0.0, 0);
+        else if ([self respondsToSelector:@selector(scrubToTime:seekSource:)]) ((void (*)(id, SEL, double, int))objc_msgSend)(self, @selector(scrubToTime:seekSource:), 0.0, 0);
+        static int n = 0; if (n++ < 3) NSLog(@"[TubeReplacer] loop video: back to the start at %.1f of %.1f", cur, total);
+    } @catch (NSException *e) {}
+}
+- (void)singleVideo:(id)video rawMediaStateDidChangeFromState:(int)from toState:(int)to mediaPlayerInitiatedSeek:(BOOL)seek {
+    %orig;
+    if (!gTRLoopOn || majorVersion() < 16) return;
+    @try {   // ended anyway (short video, coarse time updates): seek back and play
+        double total = ((double (*)(id, SEL))objc_msgSend)(self, @selector(currentVideoTotalMediaTime));
+        double cur = ((double (*)(id, SEL))objc_msgSend)(self, @selector(currentVideoMediaTime));
+        if (total < 1 || cur < total - 0.3) return;
+        id av = [self respondsToSelector:@selector(activeVideo)] ? [self performSelector:@selector(activeVideo)] : nil;
+        if ([av respondsToSelector:@selector(seekToTime:seekSource:)]) ((void (*)(id, SEL, double, int))objc_msgSend)(av, @selector(seekToTime:seekSource:), 0.0, 0);
+        if ([av respondsToSelector:@selector(play)]) [av performSelector:@selector(play)];
+        else if ([self respondsToSelector:@selector(play)]) [self performSelector:@selector(play)];
+        NSLog(@"[TubeReplacer] loop video: ended (state %d -> %d), restarted", from, to);
+    } @catch (NSException *e) {}
+}
 %end
 
 %hook YTOverflowMenuViewController
@@ -456,18 +608,40 @@ static void TRSheetRestore(id sheet) {
             if (![me respondsToSelector:s]) return;
             id act = ((id (*)(id, SEL, id, id, int, id))objc_msgSend)(actC, @selector(actionWithTitle:iconImage:style:handler:), title, icon, 0, ^(id a) {
                 // after the sheet has gone (the quality row opens a sheet of its own)
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ @try { ((void (*)(id, SEL, id))objc_msgSend)(me, s, nil); } @catch (NSException *e) { NSLog(@"[TubeReplacer] player sheet: %@ failed: %@", selName, e); } });
+                gTRSheetRowAt = [NSDate timeIntervalSinceReferenceDate];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ @try { gTRSheetRowAt = [NSDate timeIntervalSinceReferenceDate]; ((void (*)(id, SEL, id))objc_msgSend)(me, s, nil); } @catch (NSException *e) { NSLog(@"[TubeReplacer] player sheet: %@ failed: %@", selName, e); } });
             });
             if (act) [rows addObject:act];
         };
         if (TRSheetFlag(self, @"isVideoQualityAvailable") || TRSheetFlag(self, @"isVideoQualityEnabled")) {
-            NSString *q = gTRSheetQuality ?: TRSheetLabel(ov, @"_videoQualityLabel");
+            NSString *q = gTRSheetQuality;
+            // 16.x+: the menu keeps the label itself ("Auto (480p)")
+            if (!q && [self respondsToSelector:NSSelectorFromString(@"selectedVideoQualityLabelText")]) { id lq = [self performSelector:NSSelectorFromString(@"selectedVideoQualityLabelText")]; if ([lq isKindOfClass:[NSString class]] && [lq length]) q = lq; }
+            if (!q) q = TRSheetLabel(ov, @"_videoQualityLabel");
             NSString *t = (q && ![[q lowercaseString] isEqualToString:@"quality"]) ? [NSString stringWithFormat:@"Quality · %@", q] : @"Quality";
             add(t, TRSheetOutlinedIcon(@[@"SETTINGS", @"GEAR"]) ?: TRSheetImage(ov, @selector(videoQualityButtonImageForLayout:available:)) ?: TRSheetButtonImage(ov, @"_videoQualityButton") ?: TRSheetGlyph(@"HD"), @"didPressVideoQuality:");
         }
         if (TRSheetFlag(self, @"areCaptionsAvailable"))
             add([NSString stringWithFormat:@"Captions · %@", TRSheetFlag(self, @"areCaptionsEnabled") ? @"On" : @"Off"],
-                TRSheetOutlinedIcon(@[@"CLOSED_CAPTION", @"CAPTIONS", @"SUBTITLES"]) ?: TRSheetImage(ov, @selector(closedCaptionsOrSubtitlesButtonImageForLayout:available:)) ?: TRSheetButtonImage(ov, @"_closedCaptionsOrSubtitlesButton") ?: TRSheetGlyph(@"CC"), @"didPressClosedCaptions:");
+                TRSheetOutlinedIcon(@[@"CAPTIONS", @"CLOSED_CAPTION", @"SUBTITLES"]) ?: TRSheetImage(ov, @selector(closedCaptionsOrSubtitlesButtonImageForLayout:available:)) ?: TRSheetButtonImage(ov, @"_closedCaptionsOrSubtitlesButton") ?: TRSheetGlyph(@"CC"), @"didPressClosedCaptions:");
+        // Loop video (16.x and newer, as the real 16.x menu: after Captions)
+        // (not gated on isSingleLoopAvailable: the app takes that from the player's own ⋮ menu, which the tweak drops)
+        if (majorVersion() >= 16) {
+            BOOL on = gTRLoopOn || TRSheetFlag(self, @"isSingleLoopOn");
+            Class evC = NSClassFromString(@"YTDidToggleSingleVideoPlaybackLoopResponderEvent");
+            if ([evC respondsToSelector:@selector(eventWithFirstResponder:enableSingleLoop:)]) {
+                id act = ((id (*)(id, SEL, id, id, int, id))objc_msgSend)(actC, @selector(actionWithTitle:iconImage:style:handler:),
+                    [NSString stringWithFormat:@"Loop video · %@", on ? @"On" : @"Off"], (TRSheetOutlinedIcon(@[@"LOOP_ONE", @"LOOP", @"REPEAT"]) ?: TRSheetLoopIcon() ?: TRSheetGlyph(@"1")), 0, ^(id a) {
+                    gTRLoopOn = !on;   // the tweak loops the video itself (YTPlayerViewController hook below); the app's event is sent too
+                    @try {
+                        id ev = ((id (*)(id, SEL, id, BOOL))objc_msgSend)(evC, @selector(eventWithFirstResponder:enableSingleLoop:), me, !on);
+                        if ([ev respondsToSelector:@selector(send)]) [ev performSelector:@selector(send)];
+                        NSLog(@"[TubeReplacer] player sheet: loop video %@ (%@)", on ? @"off" : @"on", [ev respondsToSelector:@selector(send)] ? @"sent" : @"no send");
+                    } @catch (NSException *e) { NSLog(@"[TubeReplacer] player sheet: loop failed: %@", e); }
+                });
+                if (act) [rows addObject:act];
+            }
+        }
         add(@"Report", TRSheetOutlinedIcon(@[@"FLAG", @"OUTLINED_FLAG"]) ?: TRSheetImage(ov, @selector(flagButtonImageForLayout:available:)) ?: TRSheetButtonImage(ov, @"_flagButton") ?: TRSheetGlyph(@"!"), @"didPressReportIssue:");
         // Help & feedback: YouTube's help centre (the app's own feedback panel needs Google's feedback service)
         {
@@ -487,19 +661,56 @@ static void TRSheetRestore(id sheet) {
             id act = ((id (*)(id, SEL, id, id, int, id))objc_msgSend)(actC, @selector(actionWithTitle:iconImage:style:handler:),
                 cur ? [NSString stringWithFormat:@"Playback speed · %@", cur] : @"Playback speed", (TRSheetOutlinedIcon(@[@"PLAYBACK_SPEED", @"SLOW_MOTION_VIDEO", @"SPEED"]) ?: TRSheetYTIcon(420) ?: TRSheetGlyph(@"1x")), 0, ^(id a) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    @try { [vs performSelector:@selector(showMenuFromView:) withObject:from]; } @catch (NSException *e) { NSLog(@"[TubeReplacer] player sheet: speed failed: %@", e); }
+                    gTRSheetRowAt = [NSDate timeIntervalSinceReferenceDate];
+                    @try { [vs performSelector:@selector(showMenuFromView:) withObject:(TRSheetSubAnchor() ?: from)]; } @catch (NSException *e) { NSLog(@"[TubeReplacer] player sheet: speed failed: %@", e); }
                 });
             });
             if (act) [rows addObject:act];
         }
-        add(@"Watch in VR", TRSheetOutlinedIcon(@[@"VR", @"CARDBOARD", @"VIEW_IN_AR", @"VR_HEADSET"]) ?: TRSheetButtonImage(ov, @"_cardboardButton") ?: TRSheetGlyph(@"VR"), @"didPressCardboard:");
-        add(@"Stats for nerds", TRSheetOutlinedIcon(@[@"STATS", @"STATS_FOR_NERDS", @"INSIGHTS", @"ANALYTICS", @"SPARK"]) ?: TRSheetButtonImage(ov, @"_nerdStatsButton") ?: TRSheetGlyph(@"i"), @"didPressNerdStats:");
+        // 16.x's menu has no VR or stats rows (they are in the menu of later versions)
+        if (majorVersion() != 16) {
+            add(@"Watch in VR", TRSheetOutlinedIcon(@[@"VR", @"CARDBOARD", @"VIEW_IN_AR", @"VR_HEADSET"]) ?: TRSheetButtonImage(ov, @"_cardboardButton") ?: TRSheetGlyph(@"VR"), @"didPressCardboard:");
+            add(@"Stats for nerds", TRSheetOutlinedIcon(@[@"STATS", @"STATS_FOR_NERDS", @"INSIGHTS", @"ANALYTICS", @"SPARK"]) ?: TRSheetButtonImage(ov, @"_nerdStatsButton") ?: TRSheetGlyph(@"i"), @"didPressNerdStats:");
+        }
+        // iPhone 16.x: a Cancel row at the bottom, as the real menu
+        if (majorVersion() == 16 && [[UIDevice currentDevice] userInterfaceIdiom] != UIUserInterfaceIdiomPad && [rows count]) {
+            id act = ((id (*)(id, SEL, id, id, int, id))objc_msgSend)(actC, @selector(actionWithTitle:iconImage:style:handler:), @"Cancel", (TRSheetOutlinedIcon(@[@"CLOSE", @"DISMISSAL"]) ?: TRSheetGlyph(@"x")), 0, ^(id a) {});
+            if (act) [rows addObject:act];
+        }
         if (![rows count]) { %orig; return; }
         for (id r in rows) [sheet performSelector:@selector(addAction:) withObject:r];
         objc_setAssociatedObject(sheet, &kTRSheetOwnerKey, self, OBJC_ASSOCIATION_ASSIGN); // told when the sheet goes away (TRSheetRestore)
         UIViewController *top = TRSheetTopVC();
-        ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(sheet, @selector(presentFromViewController:animated:completion:), top, YES, nil);
-        NSLog(@"[TubeReplacer] player sheet: %lu row(s)", (unsigned long)[rows count]);
+        // iPad: a popover from the player's ⋮ button (top right), not from the screen's top left corner
+        UIView *anchor = nil;
+        if ([[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad && ([sheet respondsToSelector:@selector(presentFromView:animated:completion:)] || [sheet respondsToSelector:@selector(setSourceView:)])) {
+            UIViewController *pvc = TRSheetPlayerVC((UIViewController *)self);
+            UIView *pv = [pvc isViewLoaded] ? [pvc view] : nil;
+            for (NSString *k in @[@"_overflowButton", @"overflowButton"]) {
+                if (anchor || !pv) break;
+                NSMutableArray *q = [NSMutableArray arrayWithObject:pv];
+                for (int n = 0; [q count] && n < 400 && !anchor; n++) {
+                    UIView *v = [q objectAtIndex:0]; [q removeObjectAtIndex:0];
+                    if ([NSStringFromClass([v class]) rangeOfString:@"ControlsOverlayView"].location != NSNotFound)
+                        @try { id b = [v valueForKey:k]; if ([b isKindOfClass:[UIView class]] && [(UIView *)b window] && ![(UIView *)b isHidden]) anchor = b; } @catch (NSException *e) {}
+                    [q addObjectsFromArray:[v subviews]];
+                }
+            }
+            if (!anchor && pv) {
+                UIView *a = [pv viewWithTag:0x7E5B1];
+                if (!a) { a = [[[UIView alloc] init] autorelease]; [a setTag:0x7E5B1]; [a setUserInteractionEnabled:NO]; [pv addSubview:a]; }
+                [a setFrame:CGRectMake(CGRectGetWidth([pv bounds]) - 44, 4, 36, 36)];
+                anchor = a;
+            }
+        }
+        if (anchor) { [gTRSheetAnchor release]; gTRSheetAnchor = [anchor retain]; }
+        if (anchor && [sheet respondsToSelector:@selector(presentFromView:animated:completion:)]) ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(sheet, @selector(presentFromView:animated:completion:), anchor, YES, nil);
+        else if (anchor) { // 12.x: no presentFromView:, the popover takes its source view instead
+            [sheet performSelector:@selector(setSourceView:) withObject:anchor];
+            ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(sheet, @selector(presentFromViewController:animated:completion:), top, YES, nil);
+        }
+        else ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(sheet, @selector(presentFromViewController:animated:completion:), top, YES, nil);
+        NSLog(@"[TubeReplacer] player sheet: %lu row(s)%@", (unsigned long)[rows count], anchor ? [NSString stringWithFormat:@", from %@", NSStringFromClass([anchor class])] : @"");
     } @catch (NSException *e) { NSLog(@"[TubeReplacer] player sheet failed: %@", e); %orig; }
 }
 %end
@@ -658,8 +869,10 @@ void TRHQ720Note(NSString *vid, BOOL has) {
 @implementation TRThumbFallbackProtocol
 + (BOOL)canInitWithRequest:(NSURLRequest *)r {
     NSURL *u = [r URL];
-    // every hq720 request (the image loader may drop the "trfb" mark from the link)
-    return [[u host] isEqualToString:@"i.ytimg.com"] && [[u path] hasSuffix:@"/hq720.jpg"] && ![NSURLProtocol propertyForKey:@"TRThumbFB" inRequest:r];
+    // every video thumbnail: a picture YouTube does not have answers 404 with its grey "..." placeholder as the body, which
+    // the apps drew as the thumbnail (channel lists of older videos); WebP ones are asked as JPEG (older iOS cannot draw WebP)
+    return [[u host] isEqualToString:@"i.ytimg.com"] && ([[u path] hasPrefix:@"/vi/"] || [[u path] hasPrefix:@"/vi_webp/"])
+        && ![NSURLProtocol propertyForKey:@"TRThumbFB" inRequest:r];
 }
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)r { return r; }
 - (void)deliver:(NSData *)d type:(NSString *)type {
@@ -683,21 +896,37 @@ void TRHQ720Note(NSString *vid, BOOL has) {
     NSString *vid = [pc count] >= 3 ? pc[[pc count] - 2] : @"";
     NSString *q0 = [[[self request] URL] query];
     // the link as asked (YouTube's own signed hq720 links keep their query), without the tweak's mark
-    NSString *hq = ([q0 length] && [q0 rangeOfString:@"trfb=1"].location == NSNotFound) ? [[[self request] URL] absoluteString] : [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hq720.jpg", vid];
+    NSString *path = [[[self request] URL] path];
+    BOOL is720 = [path hasSuffix:@"/hq720.jpg"];
+    NSString *hq = [[[self request] URL] absoluteString];
+    if ([q0 rangeOfString:@"trfb=1"].location != NSNotFound) hq = [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/%@", vid, [pc lastObject]];
+    if ([path hasPrefix:@"/vi_webp/"]) {
+        NSString *name = [[[pc lastObject] stringByDeletingPathExtension] stringByAppendingPathExtension:@"jpg"];
+        hq = [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/%@", vid, name];
+    }
     NSString *mq = [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/mqdefault.jpg", vid];
-    BOOL known = TRHQ720Known(vid) == 0;
+    NSString *hd = [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hqdefault.jpg", vid];
+    BOOL known = is720 && TRHQ720Known(vid) == 0;
     void (^fallback)(void) = ^{
         [self fetch:mq then:^(NSData *d2, NSInteger c2) {
-            if ([d2 length] && c2 == 200) [self deliver:d2 type:@"image/jpeg"];
-            else [[self client] URLProtocol:self didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorFileDoesNotExist userInfo:nil]];
-            [self release];
+            if ([d2 length] && c2 == 200) { [self deliver:d2 type:@"image/jpeg"]; [self release]; return; }
+            [self fetch:hd then:^(NSData *d3, NSInteger c3) {
+                if ([d3 length] && c3 == 200) [self deliver:d3 type:@"image/jpeg"];
+                else [[self client] URLProtocol:self didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorFileDoesNotExist userInfo:nil]];
+                [self release];
+            }];
         }];
     };
     if (known) { fallback(); return; }
     [self fetch:hq then:^(NSData *d, NSInteger c) {
         if ([d length] && c == 200) { [self deliver:d type:@"image/jpeg"]; [self release]; return; }
-        TRHQ720Note(vid, NO);
-        NSLog(@"[TubeReplacer] thumbnail %@: no 1280x720 one (http %ld), using the small one", vid, (long)c);
+        if (is720) TRHQ720Note(vid, NO);
+        { static int nf = 0; if (nf++ < 20) NSLog(@"[TubeReplacer] thumbnail %@: %@ missing (http %ld), using the small one", vid, [pc lastObject], (long)c); }
+        if ([hq isEqualToString:mq]) { [self fetch:hd then:^(NSData *d3, NSInteger c3) {
+            if ([d3 length] && c3 == 200) [self deliver:d3 type:@"image/jpeg"];
+            else [[self client] URLProtocol:self didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorFileDoesNotExist userInfo:nil]];
+            [self release];
+        }]; return; }
         fallback();
     }];
 }
@@ -714,7 +943,35 @@ void TRHQ720Note(NSString *vid, BOOL has) {
 }
 %end
 
+// thumbnails drawn as YouTube's grey "..." placeholder before 2.0.683 stay in the app's image cache: empty the image caches
+// once, so they are loaded again (through the fallback)
+static void TRClearThumbCachesOnce(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud integerForKey:@"TRThumbCacheCleared"] >= 683) return;
+    [ud setInteger:683 forKey:@"TRThumbCacheCleared"];
+    @try {
+        [[NSURLCache sharedURLCache] removeAllCachedResponses];
+        NSString *caches = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSMutableArray *gone = [NSMutableArray array];
+        NSDirectoryEnumerator *en = [fm enumeratorAtPath:caches];
+        NSString *rel;
+        while ((rel = [en nextObject])) {
+            if ([[rel pathComponents] count] > 3) { [en skipDescendants]; continue; }
+            NSString *low = [[rel lastPathComponent] lowercaseString];
+            BOOL isDir = NO;
+            if (![fm fileExistsAtPath:[caches stringByAppendingPathComponent:rel] isDirectory:&isDir] || !isDir) continue;
+            if ([low rangeOfString:@"image"].location != NSNotFound || [low rangeOfString:@"thumbnail"].location != NSNotFound || [low rangeOfString:@"ytimg"].location != NSNotFound) {
+                if ([fm removeItemAtPath:[caches stringByAppendingPathComponent:rel] error:nil]) [gone addObject:rel];
+                [en skipDescendants];
+            }
+        }
+        NSLog(@"[TubeReplacer] thumbnail caches emptied once: %@", [gone count] ? [gone componentsJoinedByString:@", "] : @"(none found)");
+    } @catch (NSException *e) {}
+}
+
 %ctor {
+    TRClearThumbCachesOnce();
     [NSURLProtocol registerClass:[TRThumbFallbackProtocol class]];
     // the accounts sign-in page loads its botguard frame (/_/bscframe) too: serve the polyfilled copy from launch (upstream 6b3b27d)
     [NSURLProtocol registerClass:[TRChallengeSolverPolyfillProtocol class]];

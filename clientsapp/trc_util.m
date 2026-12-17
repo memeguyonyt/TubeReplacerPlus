@@ -93,40 +93,23 @@ NSString *TRCThumb(NSString *vid, NSString *name) { return [NSString stringWithF
 
 // Log to the system log and to a file the person can fetch: TubeReplacerClients.log in the app's Documents folder
 // (or the shared locations when the app cannot write there).
+#import "../common/TRFileLog.h"
+static TRFileLogState *gTRLogState = NULL;
 void TRCLogf(NSString *format, ...) {
     va_list args; va_start(args, format);
     NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
-    NSLog(@"%@", msg);
+    TRSyslogLine(msg);
     @try {
-        static NSArray *paths = nil;
-        static NSObject *lock = nil;
+        static TRFileLogState *st = NULL;
         static dispatch_once_t once;
-        dispatch_once(&once, ^{
-            lock = [[NSObject alloc] init];
-            NSMutableArray *p = [NSMutableArray array];
-            NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-            if ([docs count]) [p addObject:[docs[0] stringByAppendingPathComponent:@"TubeReplacerClients.log"]];
-            [p addObject:@"/var/mobile/Documents/TubeReplacerClients.log"];
-            [p addObject:@"/var/tmp/TubeReplacerClients.log"];
-            [p addObject:[NSTemporaryDirectory() stringByAppendingPathComponent:@"TubeReplacerClients.log"]];
-            paths = [p retain];
-        });
-        NSString *app = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleIdentifier"] ?: @"?";
+        dispatch_once(&once, ^{ st = TRFileLogSetup(@"TubeReplacerClients.log", @[@"/var/mobile/Documents", @"/var/tmp"], 400000); });
+        static NSString *app = nil;
+        if (!app) { app = [([[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleIdentifier"] ?: @"?") copy]; }
         NSData *line = [[NSString stringWithFormat:@"%@ [%@] %@\n", [NSDate date], app, msg] dataUsingEncoding:NSUTF8StringEncoding];
-        @synchronized (lock) {
-            NSFileManager *fm = [NSFileManager defaultManager];
-            for (NSString *path in paths) {
-                NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
-                if ([attrs fileSize] > 400000) [fm removeItemAtPath:path error:nil];
-                if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
-                NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-                if (!fh) continue;
-                [fh seekToEndOfFile];
-                [fh writeData:line];
-                [fh closeFile];
-            }
-        }
+        TRFileLogAppend(st, line);
+        gTRLogState = st;
     } @catch (NSException *e) {}
     [msg release];
 }
+void TRLogFlushNow(void) { TRFileLogFlushNow(gTRLogState); }

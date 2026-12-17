@@ -267,7 +267,18 @@ static NSDictionary *TRCRSSItem(NSDictionary *v) {
     NSString *vid = v[@"id"] ?: @"";
     NSMutableString *o = [NSMutableString string];
     [o appendFormat:@"<item><guid isPermaLink=\"false\">%@/feeds/api/videos/%@</guid>", kBase, vid];
-    [o appendFormat:@"<pubDate>%@</pubDate><title>%@</title>", TRCISODate(v[@"published"]), TRCXMLEscape(v[@"title"])];
+    // RSS dates are RFC 822 ("Tue, 06 Dec 2011 19:00:00 +0000"), as gdata's RSS feeds sent them
+    NSString *rfc = nil;
+    @try {
+        NSDate *pd = [v[@"published"] isKindOfClass:[NSDate class]] ? v[@"published"] : nil;
+        if (!pd && [v[@"published"] isKindOfClass:[NSNumber class]]) pd = [NSDate dateWithTimeIntervalSince1970:[v[@"published"] doubleValue]];
+        NSDateFormatter *df = [[[NSDateFormatter alloc] init] autorelease];
+        [df setLocale:[[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"] autorelease]];
+        [df setTimeZone:[NSTimeZone timeZoneWithAbbreviation:@"GMT"]];
+        [df setDateFormat:@"EEE, dd MMM yyyy HH:mm:ss Z"];
+        rfc = [df stringFromDate:pd ?: [NSDate date]];
+    } @catch (NSException *e) {}
+    [o appendFormat:@"<pubDate>%@</pubDate><title>%@</title>", rfc ?: TRCISODate(v[@"published"]), TRCXMLEscape(v[@"title"])];
     [o appendFormat:@"<description>%@</description>", TRCXMLEscape(v[@"desc"])];
     [o appendFormat:@"<link>https://www.youtube.com/watch?v=%@&amp;feature=youtube_gdata</link>", vid];
     [o appendFormat:@"<author>%@</author>", TRCXMLEscape(v[@"author"])];
@@ -435,7 +446,7 @@ static NSDictionary *TRCHandleGDataInner(NSURL *url, NSString *method, NSData *b
     NSString *rest = [path hasPrefix:@"/feeds/api/"] ? [path substringFromIndex:11] : [path substringFromIndex:7];
     NSMutableArray *seg = [NSMutableArray arrayWithArray:[rest componentsSeparatedByString:@"/"]];
     while ([seg count] && ![[seg lastObject] length]) [seg removeLastObject];
-    if ([seg count] > 1 && [seg[0] isEqualToString:@"mobile"]) [seg removeObjectAtIndex:0];   // feeds/mobile/videos
+    if ([seg count] > 1 && ([seg[0] isEqualToString:@"mobile"] || [seg[0] isEqualToString:@"base"])) [seg removeObjectAtIndex:0];   // feeds/mobile/videos, feeds/base/users/x/uploads (Ashens)
     if (![seg count]) return TRCError(404, @"ResourceNotFound", @"Not found", alt);
     BOOL write = ![method isEqualToString:@"GET"] && ![method isEqualToString:@"HEAD"];
     if (write) return TRCAuthHasAccount() ? TRCGDataWrite(url, method, body, seg, alt) : TRCError(401, @"InvalidToken", @"Sign in is not available", alt);

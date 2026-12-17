@@ -78,6 +78,7 @@ static NSUncaughtExceptionHandler *gTRPrevExceptionHandler = NULL;
 static void TRLogUncaught(NSException *e) {
     @try {
         NSLog(@"[TubeReplacer] CRASH: uncaught %@: %@\n%@", [e name], [e reason], [[e callStackSymbols] componentsJoinedByString:@"\n"]);
+        TRLogFlushNow();
     } @catch (NSException *x) {}
     if (gTRPrevExceptionHandler) gTRPrevExceptionHandler(e);
 }
