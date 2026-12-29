@@ -6,6 +6,8 @@
 
 ###### a mod of tubereplacer with v2.1.0 to v19 support, and working hd, preloading made the original tweak
 
+TubeReplacer+ will no longer get updates in respect of preloading.
+
 ## Is this vibecoded?
 Yes.
 
