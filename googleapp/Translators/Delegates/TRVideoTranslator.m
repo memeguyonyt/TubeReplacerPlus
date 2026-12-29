@@ -5,6 +5,7 @@
 // Handles both player responses and feed items
 
 #import "TRVideoTranslator.h"
+#include "common/YoutubeClientType.h"
 #include <Foundation/NSDictionary.h>
 #include <Foundation/NSObjCRuntime.h>
 #import "TRJSONUtils.h"
@@ -28,7 +29,7 @@ static id TRRelatedRef(NSString *videoId) {
 #import "common/SABR/TRAdaptiveFormat.h"
 #import "common/challengesolver/challengesolver.h"
 #import "common/challengesolver/challengesolver-nsig.h"
-
+#include "common/preferences.h"
 
 @implementation TRVideoTranslator
 
@@ -82,7 +83,7 @@ static id TRRelatedRef(NSString *videoId) {
         return nil;
     }
     
-    if (json[@"videoDetails"]) {
+    if (json[@"videoDetails"] || json[@"playabilityStatus"]) {
         return [self translatePlayerResponse:json error:error];
     }
     
@@ -92,6 +93,25 @@ static id TRRelatedRef(NSString *videoId) {
 #pragma mark - Player Response (Full Video Details)
 
 - (id)translatePlayerResponse:(NSDictionary *)json error:(NSError **)error {
+    // NSLog(@"json -> %@", json);
+    NSDictionary *preferences = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/dev.preloading.tubereplacer.preferences.plist"];
+    YoutubeClientType *client = [YoutubeClientType getSelectedClient];
+
+    // hack to save the visitor id for certain clients (VisionOS) that require it
+    if (client.requiresVisitorData && json[@"responseContext"][@"visitorData"]) {
+        NSArray *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory,
+                                                NSUserDomainMask,
+                                                YES);
+        NSString *visitorDataPath = [[paths firstObject] stringByAppendingPathComponent:@"clientvisitordata.plist"];
+
+        NSMutableDictionary *clientVisitorData = [NSMutableDictionary dictionaryWithContentsOfFile:visitorDataPath];
+        if (clientVisitorData == nil) {
+            clientVisitorData = [NSMutableDictionary dictionary];
+        }
+        clientVisitorData[client.nameProto] = json[@"responseContext"][@"visitorData"];
+        [clientVisitorData writeToFile:visitorDataPath atomically:TRUE];
+    }
+
     NSString *videoId = [TRJSONUtils stringFromJSON:json keyPath:@"videoDetails.videoId"];
     
     if (!videoId) {
@@ -106,17 +126,10 @@ static id TRRelatedRef(NSString *videoId) {
     NSDictionary *thumbnails = [TRJSONUtils thumbnailsFromArray:thumbArray];
     
     NSMutableArray *ytStreams = [NSMutableArray array];
-    NSDictionary *preferences = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/dev.preloading.tubereplacer.preferences.plist"];
     // A reply fetched by the shared multi-client player fetch (getvideo.x): its links are already plain
-    // (android / iOS clients, served through the local proxy), so take the "android" path: no deciphering, no SABR.
-    if ([json[@"__trPlainURLs"] boolValue]) {
-        NSString *st = preferences[@"StreamType"];
-        if (!([st isEqualToString:@"custom"] || [st isEqualToString:@"tuberepair"])) {
-            NSMutableDictionary *p = [NSMutableDictionary dictionaryWithDictionary:preferences ?: @{}];
-            p[@"StreamType"] = @"android";
-            preferences = p;
-        }
-    }
+    // (android / iOS clients, served through the local proxy): no deciphering, no SABR, whatever client is chosen
+    BOOL plainURLs = [json[@"__trPlainURLs"] boolValue];
+    BOOL needNSig = client.requiresNSig && !plainURLs;
 
 
     // formats
@@ -125,10 +138,28 @@ static id TRRelatedRef(NSString *videoId) {
     // 4 = HLS
     // 5 = SABR
 
-    if (!([preferences[@"StreamType"] isEqualToString:@"custom"] || [preferences[@"StreamType"] isEqualToString:@"tuberepair"]) ) {
+    if (client.videoStreamOverride != nil) {
+        // ============== Custom/TubeRepair ====================
+        // they wanna use a custom url for playback, so we disable everything!
+        NSURL *url = [NSURL URLWithString:[client.videoStreamOverride stringByReplacingOccurrencesOfString:@"%v" withString:videoId]];
+
+        // we don't really have a way of knowing the video quality so
+        id stream = nil;
+        if ([version() isEqualToString:@"1.3.0"] || [version() isEqualToString:@"1.2.1"]) {
+            stream = [NSClassFromString(@"YTStream") streamWithURL:url format:2 encrypted:NO precached:NO];
+        } else if ([version() isEqualToString:@"2.0.0"]) {
+            stream = [NSClassFromString(@"YTStream") streamWithURL:url MIMEType:@"video/mp4" format:2];
+        } else {
+            stream = [NSClassFromString(@"YTStream") streamWithURL:url format:2 encrypted:NO];
+        }
+        if (stream) {
+            [ytStreams addObject:stream];
+        }
+    } else {
+        // ================ HLS ======================
         NSString *hlsStreamURL = [TRJSONUtils stringFromJSON:json keyPath:@"streamingData.hlsManifestUrl"];
-        if (hlsStreamURL && (preferences[@"AllowHLS"] == nil || [preferences[@"AllowHLS"] isEqual:@YES])) {
-            if ([preferences[@"StreamType"] isEqualToString:@"web"] || [preferences[@"StreamType"] isEqualToString:@"mweb"] || preferences[@"StreamType"] == nil) {
+        if (hlsStreamURL && PreferencesBoolValue(preferences, @"AllowHLS", YES)) {
+            if (needNSig) {
                 NSString *decipheredURL = [[TRPOTokenSolver sharedInstance] decipherUrl:hlsStreamURL signatureCipher:nil];
                 if (decipheredURL) {
                     hlsStreamURL = decipheredURL;
@@ -259,7 +290,7 @@ static id TRRelatedRef(NSString *videoId) {
         NSString *sabrURL = [TRJSONUtils stringFromJSON:json keyPath:@"streamingData.serverAbrStreamingUrl"];
         NSString *ustreamConfig = [TRJSONUtils stringFromJSON:json keyPath:@"playerConfig.mediaCommonConfig.mediaUstreamerRequestConfig.videoPlaybackUstreamerConfig"];
 
-        if (sabrURL && ustreamConfig && PreferencesBoolValue(preferences, @"AllowSABR", NO) && ([preferences[@"StreamType"] isEqualToString:@"web"] || [preferences[@"StreamType"] isEqualToString:@"mweb"] || preferences[@"StreamType"] == nil )) {
+        if (sabrURL && ustreamConfig && PreferencesBoolValue(preferences, @"AllowSABR", NO) && !plainURLs && client.sabrAllowed) {
             // handle SABR
             NSMutableArray *adaptiveFormats = [[NSMutableArray alloc] init];
             for (NSDictionary *f in [TRJSONUtils arrayFromJSON:json keyPath:@"streamingData.adaptiveFormats"]) {
@@ -331,16 +362,17 @@ static id TRRelatedRef(NSString *videoId) {
         }
         
             
-
+        // =============== Muxed/Legacy Formats ============
         NSArray *formats = [TRJSONUtils arrayFromJSON:json keyPath:@"streamingData.formats"];
         for (NSDictionary *format in formats) {
             // TODO: check if the URL even needs to be deciphered
+            // should maybe be fine? -Preloading
             NSString *urlString = format[@"url"];
             NSString *signatureCipher = format[@"signatureCipher"];
             if (urlString || signatureCipher) {
                 NSURL *url = nil;
 
-                if ([preferences[@"StreamType"] isEqualToString:@"web"] || [preferences[@"StreamType"] isEqualToString:@"mweb"] || preferences[@"StreamType"] == nil) {
+                if (needNSig) {
                     NSString *decipheredURL = [[TRPOTokenSolver sharedInstance] decipherUrl:urlString signatureCipher:signatureCipher];
                     if (decipheredURL) {
                         url = [NSURL URLWithString:decipheredURL];
@@ -349,9 +381,7 @@ static id TRRelatedRef(NSString *videoId) {
                     }
                 } else {
                     url = [NSURL URLWithString:urlString];
-                }
-                // todo: check if this is android before running this.
-                
+                }                
 
                 if (url) {
                     id stream = nil;
@@ -369,26 +399,6 @@ static id TRRelatedRef(NSString *videoId) {
             }
         }
         
-    } else {
-        // they wanna use a custom url for playback, so we disable everything!
-        NSURL *url = nil;
-        if ([preferences[@"StreamType"] isEqualToString:@"tuberepair"]) {
-            url = [NSURL URLWithString:[NSString stringWithFormat:@"https://tuberepair.uptimetrackers.com/getvideo/%@", videoId]];
-        } else {
-            url = [NSURL URLWithString:[preferences[@"CustomStreamURL"] stringByReplacingOccurrencesOfString:@"%v" withString:videoId]];
-        }
-        // we don't really have a way of knowing the video quality so
-        id stream = nil;
-        if ([version() isEqualToString:@"1.3.0"] || [version() isEqualToString:@"1.2.1"]) {
-            stream = [NSClassFromString(@"YTStream") streamWithURL:url format:2 encrypted:NO precached:NO];
-        } else if (isVersion2x()) {
-            stream = [NSClassFromString(@"YTStream") streamWithURL:url MIMEType:@"video/mp4" format:2];
-        } else {
-            stream = [NSClassFromString(@"YTStream") streamWithURL:url format:2 encrypted:NO];
-        }
-        if (stream) {
-            [ytStreams addObject:stream];
-        }
     }
     
     
@@ -534,7 +544,7 @@ static id TRRelatedRef(NSString *videoId) {
             categoryLabel:@"Gaming"
             categoryTerm:category ?: @"Unknown"
             adultContent:NO
-            editURL:nil
+            editURL:videoId
             videoPro:nil];
     } else if ([version() isEqualToString:@"1.2.1"]) {
         video = [[NSClassFromString(@"YTVideo") alloc] 
@@ -564,7 +574,7 @@ static id TRRelatedRef(NSString *videoId) {
             categoryLabel:@"Gaming"
             categoryTerm:category ?: @"Unknown"
             adultContent:NO
-            editURL:nil
+            editURL:videoId
             paidContent:NO
             videoPro:nil
             liveEventURL:nil
@@ -599,7 +609,7 @@ static id TRRelatedRef(NSString *videoId) {
             categoryLabel:@"Gaming"
             categoryTerm:category ?: @"Unknown"
             adultContent:NO
-            editURL:nil
+            editURL:videoId
             paidContent:NO
             videoPro:nil
             liveEventURL:nil
@@ -955,6 +965,12 @@ static id TRRelatedRef(NSString *videoId) {
     }
     
     id videoState = [[NSClassFromString(@"YTVideoState") alloc] initWithCode:0 reason:@""];
+
+    // heavy quotes on being a URL, i just use this to smuggle certain data I need to do some actions, like playlist editing.
+    NSString *videoEditURL = videoId;
+    if (videoData[@"setVideoId"]) {
+        videoEditURL = videoData[@"setVideoId"];
+    }
     
     // Default allowed countries
     NSArray *defaultCountries = @[@"ar", @"au", @"bd", @"be", @"bg", @"br", @"ca", @"cl", @"co", @"cz", 
@@ -1028,7 +1044,7 @@ static id TRRelatedRef(NSString *videoId) {
             categoryLabel:@"Gaming"
             categoryTerm:@"Unknown"
             adultContent:NO
-            editURL:nil
+            editURL:videoEditURL
             videoPro:nil];
     } else if ([version() isEqualToString:@"1.2.1"]) {
         video = [[NSClassFromString(@"YTVideo") alloc] 
@@ -1058,7 +1074,7 @@ static id TRRelatedRef(NSString *videoId) {
             categoryLabel:@"Gaming"
             categoryTerm:@"Unknown"
             adultContent:NO
-            editURL:nil
+            editURL:videoEditURL
             paidContent:NO
             videoPro:nil
             liveEventURL:nil
@@ -1092,7 +1108,7 @@ static id TRRelatedRef(NSString *videoId) {
             categoryLabel:@"Gaming"
             categoryTerm:@"Unknown"
             adultContent:NO
-            editURL:nil
+            editURL:videoEditURL
             paidContent:NO
             videoPro:nil
             liveEventURL:nil
@@ -1126,7 +1142,7 @@ static id TRRelatedRef(NSString *videoId) {
             categoryLabel:@"Gaming"
             categoryTerm:@"Unknown"
             adultContent:NO
-            editURL:nil
+            editURL:videoEditURL
             paidContent:NO
             privateContent:NO // todo: should also be easy enough to implement
             videoPro:nil
@@ -1159,7 +1175,7 @@ static id TRRelatedRef(NSString *videoId) {
             categoryLabel:@"Gaming"
             categoryTerm:@"Unknown"
             adultContent:NO
-            editURL:nil
+            editURL:videoEditURL
             paidContent:NO
             privateContent:NO // todo: should also be easy enough to implement
             videoPro:nil
@@ -1304,89 +1320,70 @@ static id TRRelatedRef(NSString *videoId) {
     if (!video || !nextData) return;
     
     @try {
-        
-
         long likes = [video likesCount];
-
+        // NSLog(@"nextData -> %@", nextData);
         if (nextData[@"next"]) {
-            // Navigate to the like button data in /next response
-            NSDictionary *resultContents = nextData[@"next"][@"contents"][@"singleColumnWatchNextResults"][@"results"][@"results"][@"contents"];
-            
-            // like & upload date
-            if ([resultContents isKindOfClass:[NSArray class]]) {
-
-                for (NSDictionary *item in resultContents) {
-                    NSDictionary *metaContents = item[@"slimVideoMetadataSectionRenderer"][@"contents"];    
-                    if (![metaContents isKindOfClass:[NSArray class]]) continue;
-                    for (NSDictionary *metaItem in metaContents) {
-                        NSDictionary *actionBar = metaItem[@"slimVideoActionBarRenderer"];
-                        if (!actionBar) continue;
-                        
-                        NSArray *buttons = actionBar[@"buttons"];
-                        if (![buttons isKindOfClass:[NSArray class]]) continue;
-                        
-                        for (NSDictionary *buttonItem in buttons) {
-                            NSDictionary *smbr = [buttonItem objectForKey:@"slimMetadataButtonRenderer"];
-                            if (!smbr) continue;
-                            
-                            NSDictionary *sldbvm = [(NSDictionary*)[smbr objectForKey:@"button"] objectForKey:@"segmentedLikeDislikeButtonViewModel"];
-                            if (!sldbvm) continue;
-                            
-                            // Extract like status
-                            NSDictionary *likeButtonVM = [sldbvm objectForKey:@"likeButtonViewModel"];
-                            NSString *status = likeButtonVM[@"likeStatusEntity"][@"likeStatus"];
-                            
-                            // todo dislikes
-                            if (status) {
-                                objc_setAssociatedObject(video, "TRLikeStatus", status, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                            }
-
-                            for (NSDictionary *engagementPanel in nextData[@"next"][@"engagementPanels"]) {
-                                NSString *dateString = engagementPanel[@"engagementPanelSectionListRenderer"][@"content"][@"structuredDescriptionContentRenderer"][@"items"][0][@"videoDescriptionHeaderRenderer"][@"publishDate"][@"runs"][0][@"text"];
-                                if (dateString != nil) {
-                                    if ([dateString hasSuffix:@" ago"]) {
-                                        NSDate *date = [TRJSONUtils dateFromTimeAgo:dateString];
-                                        [video setValue:date forKey:l(@"uploadedDate")];
-                                        [video setValue:date forKey:l(@"publishedDate")];
-                                    } else {
-                                        NSDate *date = [TRJSONUtils dateFromShortDate:dateString];
-                                        [video setValue:date forKey:l(@"uploadedDate")];
-                                        [video setValue:date forKey:l(@"publishedDate")];
-                                    }
-                                }
-                            }
-
-                            // Extract like count
-                            NSString *accessibilityText = likeButtonVM[@"likeButtonViewModel"][@"toggleButtonViewModel"][@"toggleButtonViewModel"][@"defaultButtonViewModel"][@"buttonViewModel"][@"accessibilityText"];
-
-                            if (accessibilityText) { 
-                                NSArray *accessibilityTextContent = [accessibilityText componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-                                likes = [TRJSONUtils numberFromText:accessibilityTextContent[5]];
-                                if (likes > 0) {
-                                    [video setValue:[NSNumber numberWithLong:likes] forKey:l(@"likesCount")];
-                                }
-                                break;
-                            }
-                        }
-                        
-                        
-                    }
-                }
-            }
-
-            // comment count
-            // this number *could* be more accurate, normal web serves it with the full count.
+            // engagementPanels[4].engagementPanelSectionListRenderer.content.structuredDescriptionContentRenderer.items[4].itemSectionRenderer.contents[0].linearLayoutViewModel.items[1].listViewModel.listItems[2].listItemViewModel.trailingAccessoriesList.trailingAccessories[0].listItemLikeCountViewModel.valueIfIndifferent
+            NSLog(@"has next data!");
             NSArray *engagementPanels = nextData[@"next"][@"engagementPanels"];
             if ([engagementPanels isKindOfClass:[NSArray class]]) {
                 for (NSDictionary *panel in engagementPanels) {
-                    if (![panel[@"engagementPanelSectionListRenderer"][@"panelIdentifier"] isEqualToString:@"engagement-panel-comments-section"]) continue;
-                    NSString *commentCount = panel[@"engagementPanelSectionListRenderer"][@"header"][@"engagementPanelTitleHeaderRenderer"][@"contextualInfo"][@"runs"][0][@"text"];
-                    if (commentCount) {
-                        [video setValue:[NSNumber numberWithLong:[TRJSONUtils numberFromText:commentCount]] forKey:l(@"commentsCountHint")];
+                    // comments
+                    if ([panel[@"engagementPanelSectionListRenderer"][@"panelIdentifier"] isEqualToString:@"engagement-panel-comments-section"]) {
+                        NSString *commentCount = panel[@"engagementPanelSectionListRenderer"][@"header"][@"engagementPanelTitleHeaderRenderer"][@"contextualInfo"][@"runs"][0][@"text"];
+                        if (commentCount) {
+                            [video setValue:[NSNumber numberWithLong:[TRJSONUtils numberFromText:commentCount]] forKey:l(@"commentsCountHint")];
+                        }
+                    } 
+                    // publish date
+                    else if ([panel[@"engagementPanelSectionListRenderer"][@"panelIdentifier"] isEqualToString:@"video-description-ep-identifier"]) {
+                        NSString *dateString = panel[@"engagementPanelSectionListRenderer"][@"content"][@"structuredDescriptionContentRenderer"][@"items"][0][@"videoDescriptionHeaderRenderer"][@"publishDate"][@"runs"][0][@"text"];
+                        NSLog(@"date -> %@", dateString);
+
+                        // TODO: we should probably query the "ago" one too, and if its in the hours or minutes or seconds, use that instead of the raw date
+                        if (dateString != nil) {
+                            if ([dateString hasSuffix:@" ago"]) {
+                                NSDate *date = [TRJSONUtils dateFromTimeAgo:dateString];
+                                [video setValue:date forKey:l(@"uploadedDate")];
+                                [video setValue:date forKey:l(@"publishedDate")];
+                            } else {
+                                NSDate *date = [TRJSONUtils dateFromShortDate:dateString];
+                                [video setValue:date forKey:l(@"uploadedDate")];
+                                [video setValue:date forKey:l(@"publishedDate")];
+                            }
+                        }
+                        
+                        for (NSDictionary *descriptionSection in panel[@"engagementPanelSectionListRenderer"][@"content"][@"structuredDescriptionContentRenderer"][@"items"]) {
+                            if (descriptionSection[@"itemSectionRenderer"]) {
+                                NSString *likesValue = descriptionSection[@"itemSectionRenderer"][@"contents"][0][@"linearLayoutViewModel"][@"items"][1][@"listViewModel"][@"listItems"][2][@"listItemViewModel"][@"trailingAccessoriesList"][@"trailingAccessories"][0][@"listItemLikeCountViewModel"][@"valueIfIndifferent"];
+                                
+                                if (likesValue) { 
+                                    likes = [TRJSONUtils numberFromText:likesValue];
+                                    if (likes > 0) {
+                                        [video setValue:[NSNumber numberWithLong:likes] forKey:l(@"likesCount")];
+                                    }
+                                    break;
+                                }
+                            } else if (descriptionSection[@"expandableVideoDescriptionBodyRenderer"]) {
+                                if ([video videoDescription] == nil) {
+                                    // this value is rather iffy. YT does some special formatting to this, which may be worth eventually undoing. but im lazy rn
+                                    [video setValue:descriptionSection[@"expandableVideoDescriptionBodyRenderer"][@"attributedDescriptionBodyText"][@"content"] forKey:l(@"videoDescription")];
+                                }
+                            }
+                        }
                     }
                 }
             }
+
+            if ([video title] == nil) {
+                [video setValue:[TRJSONUtils stringFromJSON:nextData[@"next"] keyPath:@"playerOverlays.playerOverlayRenderer.videoDetails.playerOverlayVideoDetailsRenderer.title.runs[0].text"] forKey:l(@"title")];
+            }
+            if ([video viewCount] == 0) {
+                long viewCount = [TRJSONUtils numberFromText:[TRJSONUtils stringFromJSON:nextData[@"next"] keyPath:@"playerOverlays.playerOverlayRenderer.videoDetails.playerOverlayVideoDetailsRenderer.subtitle.runs[2].text"]];
+                [video setValue:[NSNumber numberWithLong:viewCount] forKey:l(@"viewCount")];
+            }
         }
+
         
         // the layout above moves often: look anywhere in the reply for the like count and the date when it found nothing
         if (nextData[@"next"]) {

@@ -2,16 +2,77 @@
 #include <spawn.h>
 #import <Preferences/PSSpecifier.h>
 #import "YTRPRootListController.h"
+#include "common/localizer.h"
 
 #define PREFS_PATH @"/var/mobile/Library/Preferences/dev.preloading.tubereplacer.preferences.plist"
 #define NOTIFY_NAME CFSTR("dev.preloading.tubereplacer.preferences/settingschanged")
 
 @implementation YTRPRootListController
 
+-(NSDictionary*)defaultValues {
+    return @{
+        // Trending
+        @"TrendingBrowseId": @"VLPLbgMm37FwiYk",
+        // Film
+        @"FilmName": localizedStringForKeyTR(@"category.film_name"),
+        @"FilmBrowseId": @"VLPLQl1BIAhZO8E",
+        // Auto
+        @"AutoName": localizedStringForKeyTR(@"category.auto_name"),
+        @"AutoBrowseId": @"VLPLBw4JXJysQ4s",
+        // Music
+        @"MusicName": localizedStringForKeyTR(@"category.music_name"),
+        @"MusicBrowseId": @"VLPLCiHOpZqcEeQ",
+        // Animals
+        @"AnimalsName": localizedStringForKeyTR(@"category.animals_name"),
+        @"AnimalsBrowseId": @"VLPLSzKMzJ51-ts",
+        // Sports
+        @"SportsName": localizedStringForKeyTR(@"category.sports_name"),
+        @"SportsBrowseId": @"VLPLT3_gZAgYD0A",
+        // Travel
+        @"TravelName": localizedStringForKeyTR(@"category.travel_name"),
+        @"TravelBrowseId": @"VLPLZKugeBmg4Wk",
+        // Games
+        @"GamesName": localizedStringForKeyTR(@"category.games_name"),
+        @"GamesBrowseId": @"VLPLKleUjYjNPFk",
+        // Comedy
+        @"ComedyName": localizedStringForKeyTR(@"category.comedy_name"),
+        @"ComedyBrowseId": @"VLPLXIYrLoXbXbY",
+        // People
+        @"PeopleName": localizedStringForKeyTR(@"category.people_name"),
+        @"PeopleBrowseId": @"VLPLVm4sO2Q3j1I",
+        // News
+        @"NewsName": localizedStringForKeyTR(@"category.news_name"),
+        @"NewsBrowseId": @"VLPLZfbKlafuccI",
+        // Entertainment
+        @"EntertainmentName": localizedStringForKeyTR(@"category.entertainment_name"),
+        @"EntertainmentBrowseId": @"VLPLaM7bIkoJFVs",
+        // Education
+        @"EducationName": localizedStringForKeyTR(@"category.education_name"),
+        @"EducationBrowseId": @"",
+        // Howto
+        @"HowtoName": localizedStringForKeyTR(@"category.howto_name"),
+        @"HowtoBrowseId": @"VLPLZSHpCBcDPz8",
+        // Nonprofit
+        @"NonprofitName": localizedStringForKeyTR(@"category.nonprofit_name"),
+        @"NonprofitBrowseId": @"VLPPLQYpFIOJv4Z4",
+        // Tech
+        @"TechName": localizedStringForKeyTR(@"category.tech_name"),
+        @"TechBrowseId": @"VLPLTfc2mqePDSY"
+    };
+}
+
 - (NSArray *)specifiers {
     if (!_specifiers) {
         NSMutableArray *specs = [[self loadSpecifiersFromPlistName:@"Root" target:self] mutableCopy];
         
+        for (PSSpecifier *specifier in specs) {
+            if ([[specifier propertyForKey:@"default"] isKindOfClass:[NSString class]]) {
+                if ([[specifier propertyForKey:@"default"] hasPrefix:@"category"]) {
+                    [specifier setProperty:localizedStringForKeyTR([specifier propertyForKey:@"default"]) forKey:@"default"];
+                }
+            }
+        }
+
         NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/dev.preloading.tubereplacer.preferences.plist"];
         NSString *selectedValue = [prefs objectForKey:@"StreamType"] ?: @"web";
         
@@ -28,7 +89,17 @@
                 [specs removeObjectAtIndex:indexToRemove];
             }
         }
+
         
+
+        // Video Conversion (TubeRepair Local) is only used on iPhone OS 3 - iOS 4: hidden from iOS 5 on
+        if (kCFCoreFoundationVersionNumber >= 675.0) {
+            for (NSInteger i = (NSInteger)specs.count - 1; i >= 0; i--) {
+                PSSpecifier *spec = [specs objectAtIndex:i];
+                if ([spec.name isEqualToString:@"Video Conversion"]) [specs removeObjectAtIndex:i];
+            }
+        }
+
         _specifiers = specs;
     }
 
@@ -50,69 +121,17 @@
     NSLog(@"Resetting category settings");
 
     // Define all category keys and their default values (from Root.plist)
-    NSDictionary *defaultValues = @{
-        // Trending
-        @"TrendingBrowseId": @"VLPLbgMm37FwiYk",
-        // Film
-        @"FilmName": @"Film & Animation",
-        @"FilmBrowseId": @"VLPLQl1BIAhZO8E",
-        // Auto
-        @"AutoName": @"Autos & Vehicles",
-        @"AutoBrowseId": @"VLPL-p0-Yh03xphS0WmPB1u5mQbRJjPRn63U",
-        // Music
-        @"MusicName": @"Music",
-        @"MusicBrowseId": @"VLPL-p0-Yh03xpgeN91B_sPpv4lJY-UfThEi",
-        // Animals
-        @"AnimalsName": @"Pets & Animals",
-        @"AnimalsBrowseId": @"VLPL-p0-Yh03xpgqRqXBDc9DbcCysUjd_CSB",
-        // Sports
-        @"SportsName": @"Sports",
-        @"SportsBrowseId": @"VLPL-p0-Yh03xpg6CLD7MDqzsAiB9aFjssWb",
-        // Travel
-        @"TravelName": @"Travel",
-        @"TravelBrowseId": @"",
-        // Games
-        @"GamesName": @"Gaming",
-        @"GamesBrowseId": @"VLPL-p0-Yh03xpi_x9L-Lqop_Kj6MTY38jqv",
-        // Comedy
-        @"ComedyName": @"Comedy",
-        @"ComedyBrowseId": @"VLPL-p0-Yh03xpj0Js3pnGO20BWWiHVn1oHz",
-        // People
-        @"PeopleName": @"People & Blogs",
-        @"PeopleBrowseId": @"VLPL-p0-Yh03xphi7-iBuIshu7olymbv7lY-",
-        // News
-        @"NewsName": @"News & Politics",
-        @"NewsBrowseId": @"VLPL-p0-Yh03xpgeG3YUmWESSrg84W8ELEUO",
-        // Entertainment
-        @"EntertainmentName": @"Entertainment",
-        @"EntertainmentBrowseId": @"VLPL-p0-Yh03xpjoqDAI46lgo8-TLDnE7mHF",
-        // Education
-        @"EducationName": @"Education",
-        @"EducationBrowseId": @"",
-        // Howto
-        @"HowtoName": @"Howto & Style",
-        @"HowtoBrowseId": @"VLPL-p0-Yh03xphCxNSaXOW09V3pKgRQCFvn",
-        // Nonprofit
-        @"NonprofitName": @"Nonprofits & Activism",
-        @"NonprofitBrowseId": @"VLPL-p0-Yh03xphnE3_KKGzkbmGNPqKF8rXp",
-        // Tech
-        @"TechName": @"Science & Technology",
-        @"TechBrowseId": @"VLPL-p0-Yh03xpgQgBqDn3T4EZbxoaYXkQjY"
-    };
+    NSDictionary *defaultValues = [self defaultValues];
 
-    // Load current prefs
     NSMutableDictionary *prefs = [NSMutableDictionary dictionaryWithContentsOfFile:PREFS_PATH];
     if (!prefs) prefs = [NSMutableDictionary dictionary];
 
-    // Set defaults for all category keys
     [defaultValues enumerateKeysAndObjectsUsingBlock:^(NSString *key, id value, BOOL *stop) {
         [prefs setObject:value forKey:key];
     }];
 
-    // Save back to disk
     [prefs writeToFile:PREFS_PATH atomically:YES];
 
-    // Notify system of changes
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), NOTIFY_NAME, NULL, NULL, YES);
 
     // Reload UI

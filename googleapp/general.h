@@ -1,3 +1,4 @@
+#include "common/preferences.h"
 #include <Foundation/Foundation.h>
 
 NSString* localizedStringForKey(NSString *key);
@@ -16,7 +17,6 @@ bool ytVideoSubtitlesNoStreamsInit(); // 2.1.0: subtitlesTracksURL: but no strea
 bool ytVideoLacksStreamsInit(); // YTVideo initializer without streams:/subtitlesTracksURL: (2.2.0+)
 NSString* l(NSString *local);
 NSString *TRPackageVersion(NSString *packageID);
-bool PreferencesBoolValue(NSDictionary* preferences, NSString *key, bool defaultValue);
 
 // File logging: everything the tweak NSLogs is also appended to
 // /var/mobile/Documents/TubeReplacer.log (trimmed at ~400 KB) so failures can be sent back for diagnosis.

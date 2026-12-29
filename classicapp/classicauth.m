@@ -18,6 +18,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import "classicauth.h"
+#import "common/tls/TRTLS.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -139,7 +140,9 @@ NSString *TRCValidAccessToken(void) {
         @"client_id": kTRCClientID, @"client_secret": kTRCClientSecret,
         @"refresh_token": refresh, @"grant_type": @"refresh_token" });
     [req setTimeoutInterval:15.0];
-    NSData *data = [NSURLConnection sendSynchronousRequest:req returningResponse:&resp error:&err];
+    NSInteger tc = 0;
+    NSData *data = TRTLSAvailable() ? TRTLSSendRequest(req, &tc) : nil; // iPhone OS 3 / iOS 4: the tweak's own TLS
+    if (!data) data = [NSURLConnection sendSynchronousRequest:req returningResponse:&resp error:&err];
     id json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     if ([json isKindOfClass:[NSDictionary class]] && [json[@"access_token"] length]) {
         TRCSaveTokenResponse(json);
@@ -217,7 +220,7 @@ NSMutableURLRequest *TRCMakeTVRequest(NSString *endpoint, NSDictionary *extraBod
 static void TRCFetchAccountName(void (^done)(NSString *name)) {
     NSMutableURLRequest *req = TRCMakeTVRequest(@"account/accounts_list", @{}, nil);
     if (!req) { done(nil); return; }
-    [NSURLConnection sendAsynchronousRequest:req queue:[NSOperationQueue mainQueue]
+    [NSURLConnection sendAsynchronousRequest:req queue:([NSOperationQueue respondsToSelector:@selector(mainQueue)] ? [NSOperationQueue mainQueue] : nil)
                            completionHandler:^(NSURLResponse *r, NSData *data, NSError *e) {
         NSString *found = nil;
         id json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
@@ -296,6 +299,12 @@ static NSString *TRCPage(NSString *body) {
         "</head><body>%@</body></html>", body];
 }
 
+// dismissing a modal: -dismissViewControllerAnimated:completion: is iOS 5+
+static void TRCDismiss(UIViewController *vc) {
+    if ([vc respondsToSelector:@selector(dismissViewControllerAnimated:completion:)]) [vc dismissViewControllerAnimated:YES completion:nil];
+    else [vc dismissModalViewControllerAnimated:YES];
+}
+
 @implementation TRCSignInViewController
 
 - (void)dealloc {
@@ -363,7 +372,7 @@ static NSString *TRCPage(NSString *body) {
 - (void)requestDeviceCode {
     NSMutableURLRequest *req = TRCFormRequest(@"https://oauth2.googleapis.com/device/code",
                                               @{ @"client_id": kTRCClientID, @"scope": kTRCScope });
-    [NSURLConnection sendAsynchronousRequest:req queue:[NSOperationQueue mainQueue]
+    [NSURLConnection sendAsynchronousRequest:req queue:([NSOperationQueue respondsToSelector:@selector(mainQueue)] ? [NSOperationQueue mainQueue] : nil)
                            completionHandler:^(NSURLResponse *r, NSData *data, NSError *err) {
         id json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         if (![json isKindOfClass:[NSDictionary class]] || ![json[@"user_code"] length]) {
@@ -407,7 +416,7 @@ static NSString *TRCPage(NSString *body) {
     NSMutableURLRequest *req = TRCFormRequest(@"https://oauth2.googleapis.com/token", @{
         @"client_id": kTRCClientID, @"client_secret": kTRCClientSecret, @"device_code": _deviceCode,
         @"grant_type": @"urn:ietf:params:oauth:grant-type:device_code" });
-    [NSURLConnection sendAsynchronousRequest:req queue:[NSOperationQueue mainQueue]
+    [NSURLConnection sendAsynchronousRequest:req queue:([NSOperationQueue respondsToSelector:@selector(mainQueue)] ? [NSOperationQueue mainQueue] : nil)
                            completionHandler:^(NSURLResponse *r, NSData *data, NSError *err) {
         _polling = NO;
         if (_finished) return;
@@ -444,7 +453,7 @@ static NSString *TRCPage(NSString *body) {
             TRCStoreTokens(t);
         }
         TRCApplySignedInState();
-        [self dismissViewControllerAnimated:YES completion:nil];
+        TRCDismiss(self);
     });
 }
 
@@ -453,7 +462,7 @@ static NSString *TRCPage(NSString *body) {
 - (void)cancel {
     _finished = YES;
     [self cancelTimer];
-    [self dismissViewControllerAnimated:YES completion:nil];
+    TRCDismiss(self);
 }
 
 - (void)backToCode {
@@ -504,7 +513,7 @@ static UIViewController *TRCTopViewController(void) {
     for (UIWindow *w in [[app windows] reverseObjectEnumerator]) [windows addObject:w];
     for (id w in windows) {
         if (![w isKindOfClass:[UIWindow class]]) continue;
-        vc = [(UIWindow *)w rootViewController];
+        vc = [w respondsToSelector:@selector(rootViewController)] ? [(UIWindow *)w rootViewController] : nil; // iOS 4+
         if (!vc) vc = TRCControllerOfView(w, 0);
         if (vc) break;
     }
@@ -537,7 +546,7 @@ static void TRCPresentSignInAttempt(int attempt) {
         TRCSignInViewController *vc = [[[TRCSignInViewController alloc] init] autorelease];
         UINavigationController *nav = [[[UINavigationController alloc] initWithRootViewController:vc] autorelease];
         nav.navigationBar.tintColor = [UIColor colorWithRed:0.8 green:0.09 blue:0.12 alpha:1.0];
-        nav.modalPresentationStyle = UIModalPresentationFormSheet;
+        if ([nav respondsToSelector:@selector(setModalPresentationStyle:)]) nav.modalPresentationStyle = UIModalPresentationFormSheet; // iOS 3.2+
         sTRCNav = nav; // not retained; cleared in -dealloc of the sign-in controller
         if ([top respondsToSelector:@selector(presentViewController:animated:completion:)])
             [top presentViewController:nav animated:YES completion:nil];
@@ -583,7 +592,7 @@ static TRCSignInAlert *sTRCAlert = nil; // retained while on screen
 
 static UIImage *TRCButtonImage(BOOL pressed) {
     CGSize sz = CGSizeMake(20, 44);
-    UIGraphicsBeginImageContextWithOptions(sz, NO, 0);
+    if (&UIGraphicsBeginImageContextWithOptions) UIGraphicsBeginImageContextWithOptions(sz, NO, 0); else UIGraphicsBeginImageContext(sz); // iOS 4+
     CGContextRef c = UIGraphicsGetCurrentContext();
     UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0.5, 0.5, sz.width - 1, sz.height - 1) cornerRadius:6];
     [p addClip];
@@ -615,8 +624,10 @@ static UIImage *TRCButtonImage(BOOL pressed) {
     _box.layer.cornerRadius = 10;
     _box.layer.borderWidth = 2;
     _box.layer.borderColor = [UIColor colorWithWhite:0.92 alpha:0.9].CGColor;
-    _box.layer.shadowColor = [UIColor blackColor].CGColor;
-    _box.layer.shadowOpacity = 0.6; _box.layer.shadowRadius = 8; _box.layer.shadowOffset = CGSizeMake(0, 4);
+    if ([_box.layer respondsToSelector:@selector(setShadowOpacity:)]) { // iOS 3.2+
+        _box.layer.shadowColor = [UIColor blackColor].CGColor;
+        _box.layer.shadowOpacity = 0.6; _box.layer.shadowRadius = 8; _box.layer.shadowOffset = CGSizeMake(0, 4);
+    }
     CAGradientLayer *bg = [CAGradientLayer layer];
     bg.colors = @[ (id)[UIColor colorWithRed:0.18 green:0.24 blue:0.45 alpha:0.97].CGColor,
                    (id)[UIColor colorWithRed:0.07 green:0.11 blue:0.29 alpha:0.97].CGColor ];
@@ -690,7 +701,7 @@ static UIImage *TRCButtonImage(BOOL pressed) {
     CGRect bf = CGRectMake(floor((b.size.width - w) / 2), top, w, h);
     _box.transform = CGAffineTransformIdentity;
     _box.frame = bf;
-    _box.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:_box.bounds cornerRadius:10].CGPath;
+    if ([_box.layer respondsToSelector:@selector(setShadowPath:)] && NSClassFromString(@"UIBezierPath")) _box.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:_box.bounds cornerRadius:10].CGPath;
     for (CALayer *l in _box.layer.sublayers) {
         if ([l.name isEqualToString:@"bg"]) l.frame = _box.bounds;
         if ([l.name isEqualToString:@"gloss"]) l.frame = CGRectMake(0, 0, w, 40);
@@ -703,7 +714,7 @@ static UIImage *TRCButtonImage(BOOL pressed) {
 }
 
 - (void)keyboardWillShow:(NSNotification *)n {
-    CGRect kb = [[n userInfo][UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGRect kb = (&UIKeyboardFrameEndUserInfoKey ? [[n userInfo][UIKeyboardFrameEndUserInfoKey] CGRectValue] : [[n userInfo][UIKeyboardBoundsUserInfoKey] CGRectValue]);
     kb = [_overlay convertRect:[_overlay.window convertRect:kb fromWindow:nil] fromView:nil];
     _kbTop = kb.origin.y;
     [UIView animateWithDuration:0.25 animations:^{ [self layout]; }];

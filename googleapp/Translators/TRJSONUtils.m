@@ -1,3 +1,4 @@
+#import <UIKit/UIKit.h>
 // TRJSONUtils.m
 // TubeReplacer
 //
@@ -330,6 +331,28 @@
         }
     }
     
+    // iPad: the 1280x720 picture too (as the 10.x+ apps get it), listed as 640x360 as well since the apps take the listed size
+    // closest to the cell's; "trfb=1" makes TRThumbFallbackProtocol (general.x) answer with a smaller one if YouTube has none
+    BOOL pad = [[UIDevice currentDevice] respondsToSelector:@selector(userInterfaceIdiom)] && [[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad;
+    if (pad) {
+        NSString *vid = nil;
+        for (NSDictionary *thumb in thumbnailsArray) {
+            NSString *u = [thumb isKindOfClass:[NSDictionary class]] ? [thumb objectForKey:@"url"] : nil;
+            if (![u isKindOfClass:[NSString class]]) continue;
+            NSRange r = [u rangeOfString:@"/vi/"];
+            if (r.location == NSNotFound) r = [u rangeOfString:@"/vi_webp/"];
+            if (r.location == NSNotFound) continue;
+            NSString *rest = [u substringFromIndex:NSMaxRange(r)];
+            NSRange sl = [rest rangeOfString:@"/"];
+            if (sl.location == 11) { vid = [rest substringToIndex:11]; break; }
+        }
+        if (vid) {
+            NSURL *hd = [NSURL URLWithString:[NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hq720.jpg?trfb=1", vid]];
+            CGSize s1 = CGSizeMake(640, 360), s2 = CGSizeMake(1280, 720);
+            [thumbnails setObject:hd forKey:[NSValue valueWithBytes:&s1 objCType:@encode(CGSize)]];
+            [thumbnails setObject:hd forKey:[NSValue valueWithBytes:&s2 objCType:@encode(CGSize)]];
+        }
+    }
     return thumbnails;
 }
 

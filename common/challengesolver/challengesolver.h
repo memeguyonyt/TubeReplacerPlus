@@ -1,10 +1,12 @@
 #include <Foundation/Foundation.h>
+#include "common/localizer.h"
 #import <UIKit/UIKit.h>
 
 // This does both N/Sig & POToken solving.
 // Huge props to https://github.com/LuanRT/BgUtils as a reference to this :D
 @interface TRPOTokenSolver : NSObject <UIWebViewDelegate>
 @property (nonatomic, strong) UIWebView *webView;
+@property (nonatomic, strong) NSString *userAgent;
 
 // for solving integrety token
 @property (nonatomic, strong) NSString *messageId;
@@ -25,6 +27,7 @@
 // botguard
 @property (nonatomic, strong) NSString *botguardChallenge;
 @property (nonatomic, strong) NSString *botguardResponse;
+
 
 // callbacks
 @property (nonatomic, copy) void (^vmReadyCallback)();

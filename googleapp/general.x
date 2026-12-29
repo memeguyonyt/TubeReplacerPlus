@@ -1,6 +1,8 @@
 #import <objc/message.h>
 #include "appheaders.h"
 #include "general.h"
+#include "common/preferences.h"
+#include "common/YoutubeClientType.h"
 #import "sys/utsname.h"
 #import <objc/runtime.h>
 #import "common/challengesolver/TRChallengeSolverPolyfillProtocol.h"
@@ -189,6 +191,10 @@ static void compat_check() {
     if (orig) {
         objc_setAssociatedObject(orig, @"channelCache_", [[%c(YTCache) alloc] initWithExpirationInterval:1086070784 countLimit:500], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+
+    // generate visitor data on start for visionos to avoid oobe giving a playback error
+    // also a pretty big hack
+    [self makeVideoRequestWithVideoID:@"" responseBlock:nil errorBlock:nil];
     return orig;
 }
 
@@ -200,6 +206,10 @@ static void compat_check() {
     if (orig) {
         objc_setAssociatedObject(orig, @"channelCache_", [[%c(YTCache) alloc] initWithExpirationInterval:1086070784 countLimit:500], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+
+    // generate visitor data on start for visionos to avoid oobe giving a playback error
+    // also a pretty big hack
+    [self makeVideoRequestWithVideoID:@"" responseBlock:nil errorBlock:nil];
     return orig;
 }
 
@@ -211,6 +221,22 @@ static void compat_check() {
     if (orig) {
         id channelCache = [[%c(YTCache) alloc] initWithExpirationInterval:1086070784 countLimit:500];
         objc_setAssociatedObject(orig, @"channelCache_", channelCache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    // generate visitor data on start for visionos to avoid oobe giving a playback error
+    // also a pretty big hack
+    YoutubeClientType *selectedClient = [YoutubeClientType getSelectedClient];
+
+    if (selectedClient.requiresVisitorData) {
+        NSArray *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory,
+                                                NSUserDomainMask,
+                                                YES);
+        NSString *visitorDataPath = [[paths firstObject] stringByAppendingPathComponent:@"clientvisitordata.plist"];
+
+        NSMutableDictionary *clientVisitorData = [NSMutableDictionary dictionaryWithContentsOfFile:visitorDataPath];
+        if (clientVisitorData[selectedClient.nameProto] == nil) {
+            [self makeVideoRequestWithVideoID:@"" responseBlock:^(id response){} errorBlock:^(id error){}];
+        }
     }
     return orig;
 }

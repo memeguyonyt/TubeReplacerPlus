@@ -208,6 +208,7 @@
                                                     options:0
                                                     error:&error];
     if (error) {
+        self.errorAlert([NSString stringWithFormat:localizedStringForKeyTR(@"nsig.error_occured"), error]);
         NSLog(@"[N/Sig] solution did not succeed!");
         [urlQueries release];
         return nil;
@@ -215,6 +216,7 @@
 
     if (!solvedNSig[@"n"] && !solvedNSig[@"sig"]) {
         NSLog(@"n/sig failed to decipher!");
+        self.errorAlert(localizedStringForKeyTR(@"nsig.no_solution"));
         [urlQueries release];
         return nil;
     }

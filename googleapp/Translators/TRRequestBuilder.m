@@ -42,6 +42,18 @@ static NSString *TRVideoIdString(id v) {
         [body setObject:[client makeContext] forKey:@"context"];
     }
     
+    if (client.requiresVisitorData) {
+        NSArray *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory,
+                                                NSUserDomainMask,
+                                                YES);
+        NSString *visitorDataPath = [[paths firstObject] stringByAppendingPathComponent:@"clientvisitordata.plist"];
+
+        NSDictionary *clientVisitorData = [NSDictionary dictionaryWithContentsOfFile:visitorDataPath];
+        if (clientVisitorData[client.nameProto]) {
+            body[@"context"][@"client"][@"visitorData"] = clientVisitorData[client.nameProto];
+        }
+    }
+    
     return body;
 }
 
@@ -208,7 +220,7 @@ static NSString *TRVideoIdString(id v) {
     
     NSData *out = [enc dataRepresentation];
     [enc release];
-    NSLog(@"param -> %@", [self urlEncodeBase64:out]);
+    // NSLog(@"param -> %@", [self urlEncodeBase64:out]);
 
     // Filter params: EgIQAg%3D%3D = channels, EgIQAQ%3D%3D = videos
     // NSString *filterParams = channelOnly ? @"EgIQAg%3D%3D" : @"EgIQAQ%3D%3D";
@@ -402,6 +414,29 @@ static NSString *TRVideoIdString(id v) {
 }
 
 #pragma mark - Playlist Management
+
++ (NSData *)removeVideoFromPlaylistBodyWithSetVideoIds:(NSArray *)setVideoIds playlistId:(NSString*)playlistId
+                         client:(YoutubeClientType *)client {
+    
+    NSMutableDictionary *body = [self baseBodyWithClient:client];
+    
+    if (setVideoIds && [setVideoIds count] != 0) {
+        // The target structure for like endpoint
+        NSMutableArray *actions = [[NSMutableArray alloc] init];
+        for (NSString *setVideoId in setVideoIds) {
+            [actions addObject:@{
+                @"setVideoId":setVideoId,
+                @"action":@"ACTION_REMOVE_VIDEO"
+            }];
+        }
+
+        [body setObject:actions forKey:@"actions"];
+        [body setObject:playlistId forKey:@"playlistId"];
+
+    }
+    
+    return [self serializeBody:body];
+}
 
 + (NSData *)addVideoToPlaylistBodyWithVideoIds:(NSArray *)videoIds playlistId:(NSString*)playlistId
                          client:(YoutubeClientType *)client {

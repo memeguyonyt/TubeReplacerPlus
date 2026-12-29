@@ -9,6 +9,7 @@
 #import <objc/runtime.h>
 #include "appheaders.h"
 #include "general.h"
+#include "common/preferences.h"
 #include "Translators/TRTranslators.h"
 #import "common/challengesolver/challengesolver-potokens.h"
 
@@ -77,6 +78,7 @@ extern void TRFetchHDFormatsJSON(NSString *videoID, NSDictionary *primary, void 
                 }
             }
             // a path-joined local link comes out as "http:/127.0.0.1:..." (one slash): AVPlayer and NSURL need both
+
             if ([hdURL hasPrefix:@"http:/"] && ![hdURL hasPrefix:@"http://"]) hdURL = [@"http://" stringByAppendingString:[hdURL substringFromIndex:6]];
             if ([hdURL length] && json0) {
                 NSMutableDictionary *mj0 = [NSMutableDictionary dictionaryWithDictionary:json0];

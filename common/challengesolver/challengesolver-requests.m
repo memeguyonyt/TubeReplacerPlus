@@ -17,6 +17,7 @@
     if (positional) {
         // the web player's own wire format: a positional array, application/json+protobuf
         [request setHTTPBody:[NSJSONSerialization dataWithJSONObject:@[body[@"request_key"], body[@"botguard_response"]] options:0 error:nil]];
+    [request setValue:self.userAgent forHTTPHeaderField:@"OV-User-Agent"];
         [request setValue:@"application/json+protobuf" forHTTPHeaderField:@"content-type"];
         [request setValue:@"https://www.youtube.com" forHTTPHeaderField:@"origin"];
         [request setValue:@"https://www.youtube.com/" forHTTPHeaderField:@"referer"];
@@ -295,7 +296,8 @@
                                                                                 error:&error];
 
         if (error) {
-            NSLog(@"error -> %@", error);
+            NSLog(@"[TubeReplacer] ytCfg regex error -> %@", error);
+            self.errorAlert(localizedStringForKeyTR(@"botguard.ytcfg_regex_fail"));
             callback(error);
             return;
         } 
@@ -440,6 +442,7 @@
     [request setValue:@"application/json" forHTTPHeaderField:@"content-type"];
     [request setValue:@"AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw" forHTTPHeaderField:@"x-goog-api-key"];
     [request setValue:@"grpc-web-javascript/0.1" forHTTPHeaderField:@"x-user-agent"];
+    [request setValue:self.userAgent forHTTPHeaderField:@"OV-User-Agent"];
     [request setValue:@"grpc-web-javascript/0.1" forHTTPHeaderField:@"OV-User-Agent"];
 
     NSError *error = nil;
@@ -457,11 +460,13 @@
                             error:&error];
     if (error) {
         NSLog(@"[TubeReplacer] POToken challenge json decode failed!");
+        self.errorAlert(localizedStringForKeyTR(@"botguard.challenge_json_fail"));
         return nil;
     }
 
     if (![json isKindOfClass:[NSDictionary class]]) {
         NSLog(@"[TubeReplacer] POToken challenge json not a dictionary");
+        self.errorAlert(localizedStringForKeyTR(@"botguard.challenge_json_fail"));
         return nil;
     }
 

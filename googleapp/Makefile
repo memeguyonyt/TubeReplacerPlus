@@ -56,6 +56,10 @@ TubeReplacerGoogle_FILES = ios4polyfill.m polyfill.x \
 	migration.x \
 	$(shell find $(COMMON)/challengesolver -type f -name '*.m') \
 	$(shell find $(COMMON)/SABR -type f -name '*.m') \
+	$(COMMON)/localizer.m \
+	$(COMMON)/tls/TRTLS.m \
+	$(COMMON)/preferences.m \
+	$(wildcard $(LIB_DIR)/mbedtls/library/*.c) \
 	Translators/TRJSONUtils.m \
 	Translators/TRJSONTranslator.m \
 	Translators/TRContiunation.m \
@@ -74,6 +78,7 @@ TubeReplacerGoogle_FILES = ios4polyfill.m polyfill.x \
 TubeReplacerGoogle_CFLAGS = -fno-objc-arc -include $(THEOS_PROJECT_DIR)/googleapp/ios4compat.h -ITranslators -DGOOGLE_APP=1 -DTR_BUILD=\"$(shell sed -n 's/^Version: //p' $(THEOS_PROJECT_DIR)/control)\"
 # TubeReplacerGoogle_LDFLAGS = ../lib/libtree-sitter.a
 # TubeReplacerGoogle_LDFLAGS = ../lib/libposixshim.a
+TubeReplacerGoogle_CFLAGS += -DTR_HAVE_TLS=1 -I$(LIB_DIR)/mbedtls/include -I$(THEOS_PROJECT_DIR) -DMBEDTLS_USER_CONFIG_FILE=\"common/tls/TRTLSConfig.h\"
 TubeReplacerGoogle_OBJCFLAGS += -I$(LIB_DIR)/protobuf
 TubeReplacerGoogle_OBJCFLAGS += -I$(THEOS_PROJECT_DIR)/common/SABR/proto/generated
 

@@ -449,21 +449,98 @@ static void TRCSCollect(id node, NSMutableArray *out, NSMutableSet *seen) {
     for (id x in [d allValues]) TRCSCollect(x, out, seen);
 }
 
+// "1.2M subscribers" / "1,234 videos" / "12K" -> a number
+static unsigned long long TRCSNumber(NSString *t) {
+    if (![t isKindOfClass:[NSString class]] || ![t length]) return 0;
+    NSString *c = [[t lowercaseString] stringByReplacingOccurrencesOfString:@"," withString:@""];
+    NSScanner *sc = [NSScanner scannerWithString:c];
+    [sc setCharactersToBeSkipped:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789."] invertedSet]];
+    double v = 0;
+    if (![sc scanDouble:&v]) return 0;
+    NSString *rest = [[c substringFromIndex:[sc scanLocation]] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    if ([rest hasPrefix:@"k"]) v *= 1e3; else if ([rest hasPrefix:@"m"]) v *= 1e6; else if ([rest hasPrefix:@"b"]) v *= 1e9;
+    return (unsigned long long)v;
+}
+// the channel page header's "@handle • 1.2M subscribers • 345 videos" row (and the older c4 header's own fields)
+static void TRCSCountsFromChannelPage(NSDictionary *j, unsigned long long *subs, unsigned long long *videos) {
+    NSMutableArray *parts = [NSMutableArray array];
+    NSMutableArray *st = [NSMutableArray arrayWithObject:j[@"header"] ?: @{}];
+    while ([st count]) {
+        id n = [st lastObject]; [st removeLastObject];
+        if ([n isKindOfClass:[NSArray class]]) { [st addObjectsFromArray:n]; continue; }
+        if (![n isKindOfClass:[NSDictionary class]]) continue;
+        if ([n[@"metadataParts"] isKindOfClass:[NSArray class]])
+            for (id mp in n[@"metadataParts"]) { NSString *t = TRCSText([mp isKindOfClass:[NSDictionary class]] ? mp[@"text"] : nil); if ([t length]) [parts addObject:t]; }
+        for (NSString *k in @[@"subscriberCountText", @"videosCountText"]) { NSString *t = TRCSText(n[k]); if ([t length]) [parts addObject:t]; }
+        [st addObjectsFromArray:[n allValues]];
+    }
+    NSMutableArray *numeric = [NSMutableArray array];
+    for (NSString *t in parts) {
+        NSString *l = [t lowercaseString];
+        if ([l hasPrefix:@"@"]) continue;
+        if (!*subs && [l rangeOfString:@"subscriber"].location != NSNotFound) { *subs = TRCSNumber(t); continue; }
+        if (!*videos && [l rangeOfString:@"video"].location != NSNotFound) { *videos = TRCSNumber(t); continue; }
+        if ([t rangeOfCharacterFromSet:[NSCharacterSet decimalDigitCharacterSet]].location != NSNotFound) [numeric addObject:t];
+    }
+    // another language: the row lists subscribers, then videos
+    if (!*subs && [numeric count] > 0) *subs = TRCSNumber(numeric[0]);
+    if (!*videos && [numeric count] > 1) *videos = TRCSNumber(numeric[1]);
+}
+
 static id TRCSMakeChannel(NSDictionary *c) {
     Class cls = NSClassFromString(@"YTChannel");
     id ch = [cls alloc];
     NSURL *th = [c[@"thumb"] length] ? [NSURL URLWithString:c[@"thumb"]] : nil;
+    unsigned long long vc = [c[@"videos"] unsignedLongLongValue], sc = [c[@"subs"] unsignedLongLongValue];
+    SEL s4 = @selector(initWithDisplayName:channelID:title:summary:updated:videoCount:thumbnailURL:subscribersCount:paidContent:parentChannelURLs:);
     SEL s3 = @selector(initWithDisplayName:channelID:summary:updated:videoCount:thumbnailURL:subscribersCount:paidContent:parentChannelURLs:);
     SEL s2 = @selector(initWithDisplayName:channelID:summary:updated:videoCount:thumbnailURL:subscribersCount:paidContent:);
     SEL s1 = @selector(initWithDisplayName:channelID:summary:updated:videoCount:thumbnailURL:subscribersCount:);
+    if ([cls instancesRespondToSelector:s4])
+        return [((id (*)(id, SEL, id, id, id, id, id, unsigned long long, id, unsigned long long, BOOL, id))objc_msgSend)(ch, s4, c[@"name"], c[@"id"], c[@"name"], @"", [NSDate date], vc, th, sc, NO, nil) autorelease];
     if ([cls instancesRespondToSelector:s3])
-        return [((id (*)(id, SEL, id, id, id, id, unsigned long long, id, unsigned long long, BOOL, id))objc_msgSend)(ch, s3, c[@"name"], c[@"id"], @"", [NSDate date], 0ULL, th, 0ULL, NO, nil) autorelease];
+        return [((id (*)(id, SEL, id, id, id, id, unsigned long long, id, unsigned long long, BOOL, id))objc_msgSend)(ch, s3, c[@"name"], c[@"id"], @"", [NSDate date], vc, th, sc, NO, nil) autorelease];
     if ([cls instancesRespondToSelector:s2])
-        return [((id (*)(id, SEL, id, id, id, id, unsigned long long, id, unsigned long long, BOOL))objc_msgSend)(ch, s2, c[@"name"], c[@"id"], @"", [NSDate date], 0ULL, th, 0ULL, NO) autorelease];
+        return [((id (*)(id, SEL, id, id, id, id, unsigned long long, id, unsigned long long, BOOL))objc_msgSend)(ch, s2, c[@"name"], c[@"id"], @"", [NSDate date], vc, th, sc, NO) autorelease];
     if ([cls instancesRespondToSelector:s1])
-        return [((id (*)(id, SEL, id, id, id, id, unsigned long long, id, unsigned long long))objc_msgSend)(ch, s1, c[@"name"], c[@"id"], @"", [NSDate date], 0ULL, th, 0ULL) autorelease];
+        return [((id (*)(id, SEL, id, id, id, id, unsigned long long, id, unsigned long long))objc_msgSend)(ch, s1, c[@"name"], c[@"id"], @"", [NSDate date], vc, th, sc) autorelease];
     [ch release];
     return nil;
+}
+
+// every listed channel's page, at most 6 at a time and 8 s in all: its subscriber and video counts
+static void TRCSFillCounts(NSMutableArray *found, void (^done)(void)) {
+    NSUInteger n = MIN([found count], (NSUInteger)40);
+    if (!n) { done(); return; }
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        dispatch_group_t g = dispatch_group_create();
+        dispatch_semaphore_t slots = dispatch_semaphore_create(6);
+        NSLock *lock = [[NSLock alloc] init];
+        __block NSUInteger filled = 0;
+        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:8];
+        for (NSUInteger i = 0; i < n; i++) {
+            if ([until timeIntervalSinceNow] <= 0) break;
+            if (dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX([until timeIntervalSinceNow], 0) * NSEC_PER_SEC)))) break;
+            NSDictionary *c = found[i];
+            dispatch_group_enter(g);
+            TRPostInnerTubeShared(@"browse", @{ @"browseId": c[@"id"] }, ^(NSDictionary *j, NSInteger code, NSError *err) {
+                unsigned long long subs = 0, videos = 0;
+                if ([j isKindOfClass:[NSDictionary class]]) TRCSCountsFromChannelPage(j, &subs, &videos);
+                if (subs || videos) {
+                    NSMutableDictionary *m = [[c mutableCopy] autorelease];
+                    m[@"subs"] = @(subs); m[@"videos"] = @(videos);
+                    [lock lock]; found[i] = m; filled++; [lock unlock];
+                }
+                dispatch_semaphore_signal(slots);
+                dispatch_group_leave(g);
+            });
+        }
+        dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX([until timeIntervalSinceNow], 0.5) * NSEC_PER_SEC)));
+        [lock lock];
+        NSLog(@"[TubeReplacer] channel store: counts for %lu of %lu channel(s)", (unsigned long)filled, (unsigned long)n);
+        [lock unlock];
+        done();
+    });
 }
 
 %hook YTGDataService
@@ -472,7 +549,7 @@ static id TRCSMakeChannel(NSDictionary *c) {
     id rb = [responseBlock copy], eb = [errorBlock copy], me = [self retain];
     NSMutableArray *found = [[NSMutableArray alloc] init];
     NSMutableSet *seen = [[NSMutableSet alloc] init];
-    void (^finish)(void) = [^{
+    void (^build)(void) = [^{
         NSMutableArray *entries = [NSMutableArray array];
         for (NSDictionary *c in found) { id ch = TRCSMakeChannel(c); if (ch) [entries addObject:ch]; if ([entries count] >= 40) break; }
         NSLog(@"[TubeReplacer] channel store: %lu recommended channel(s)", (unsigned long)[entries count]);
@@ -490,6 +567,8 @@ static id TRCSMakeChannel(NSDictionary *c) {
             [rb release]; [eb release]; [me release]; [found release]; [seen release];
         });
     } copy];
+    // the store shows each channel's subscriber and video counts: the pages hold them, the feeds don't
+    void (^finish)(void) = [^{ TRCSFillCounts(found, ^{ build(); [build release]; }); } copy];
     TRPostInnerTubeShared(@"browse", @{ @"browseId": @"FEwhat_to_watch" }, ^(NSDictionary *home, NSInteger code, NSError *err) {
         TRCSCollect(home[@"contents"], found, seen);
         NSLog(@"[TubeReplacer] channel store: home http=%ld -> %lu channel(s)", (long)code, (unsigned long)[found count]);

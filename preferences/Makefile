@@ -7,7 +7,7 @@ include $(THEOS)/makefiles/common.mk
 BUNDLE_NAME = TubeReplacerPrefs
 LIB_DIR = $(THEOS_PROJECT_DIR)/lib
 
-TubeReplacerPrefs_FILES = arcshim.c YTRPRootListController.m YTRPDebugListController.m YTRPQualitySelectorListController.m $(LIB_DIR)/zip/src/zip.c
+TubeReplacerPrefs_FILES = arcshim.c YTRPRootListController.m YTRPDebugListController.m YTRPQualitySelectorListController.m YTRPConverterListController.m $(LIB_DIR)/zip/src/zip.c $(THEOS_PROJECT_DIR)/common/localizer.m
 TubeReplacerPrefs_FRAMEWORKS = UIKit MessageUI
 TubeReplacerPrefs_PRIVATE_FRAMEWORKS = Preferences
 TubeReplacerPrefs_INSTALL_PATH = /Library/PreferenceBundles

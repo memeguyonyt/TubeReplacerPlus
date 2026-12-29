@@ -16,6 +16,7 @@ NSArray *TRCListItems(NSString *key, NSString *kind, NSInteger start, NSInteger 
                       NSString *endpoint, NSData *(^firstBody)(void), YoutubeClientType *client);
 NSDictionary *TRCVideoDetails(NSString *vid);            // model for one video (player videoDetails + microformat)
 void TRCForgetPlayer(NSString *vid);
+NSDictionary *TRCFindPlayer(NSString *vid);               // a playable answer with adaptive streams, kept for the local streams
 NSDictionary *TRCStreamFor(NSString *vid);               // @{ url, ua, length, title, author, seconds } for an mp4 stream, or nil (@{ error } when none)
 NSString *TRCResolveChannelId(NSString *name);          // user name / handle / "UC..." -> channel id
 NSArray *TRCRelated(NSString *vid, NSInteger start, NSInteger max, BOOL *hasMore);

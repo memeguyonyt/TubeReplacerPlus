@@ -1,0 +1,36 @@
+// do you speak a language that isn't already here? translate this file yourself, then send me a PR!
+
+//Thịnh was here :D // categories in the side panel. these were previously fetched & localized server side, you may be able to find the original version if you search hard enough in your language
+category.film_name = "Phim & hoạt hình";
+category.autos_name = "Phương tiện";
+category.music_name = "Âm nhạc";
+category.animals_name = "Thú cưng & động vật";
+category.sports_name = "Thể thao";
+category.travel_name = "Du lịch";
+category.games_name = "Game";
+category.comedy_name = "Phim hài";
+category.people_name = "Blogs";
+category.news_name = "Tin tức";
+category.entertainment_name = "Giải trí";
+category.education_name = "Giáo dục";
+category.howto_name = "Hướng dẫn";
+category.nonprofit_name = "Các hoạt động phi lợi nhuận";
+category.tech_name = "Khoa học & Công nghệ";
+
+login.select_account = "Chọn tài khoản";
+login.please_wait = "Đợi xíu...";
+login.something_went_wrong = "Hmm, hình như bị lỗi rồi :( . %@";
+login.loading = "Đang tải...";
+
+// botguard is a system from youtube to prevent bots
+botguard.integrity_fail = "botguard integrity challenge failed! SABR playback might not work (are u bot ?).";
+botguard.scrambled_json_fail = "potoken descrambled challenge failed get correct output";
+botguard.challenge_json_fail = "potoken challenge failed get correct output";
+botguard.ytcfg_regex_fail = "botguard failed to find ytcfg";
+
+nsig.missing_js_on_use = "n/sig không tải kịp dữ liệu. chức năng phát lại có thể sẽ không hoạt động. hãy thử lại hoặc chuyển sang độ phân giải 360p";
+nsig.webview_not_started = "n/sig không khởi động đúng cách! chức năng phát lại có thể sẽ không hoạt động.";
+nsig.error_occured ="đã xảy ra lỗi trong quá trình giải mã nsig. chức năng phát lại có thể sẽ không hoạt động. %@";
+nsig.no_solution = "n/sig không xuất ra bất cứ thứ gì. chức năng phát lại có thể sẽ không hoạt động.";
+
+migration.failed = "Quá trình tự động di chuyển thất bại! Hãy xem phần FAQ trên cydia để tìm giải pháp.";

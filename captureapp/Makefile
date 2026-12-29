@@ -23,7 +23,9 @@ TubeReplacerCaptureApp_FILES = $(GOOGLE_APP_FILES)/signin.x \
 	$(THEOS_PROJECT_DIR)/base64/NSData+Base64.m \
 	$(THEOS_PROJECT_DIR)/base64/NSString+Base64.m \
 	$(COMMON)/Protobuf.m \
-	$(COMMON)/YoutubeClientType.m
+	$(COMMON)/YoutubeClientType.m \
+	$(COMMON)/localizer.m \
+	$(COMMON)/preferences.m
 TubeReplacerCaptureApp_CFLAGS = -fno-objc-arc -I$(THEOS_PROJECT_DIR) -I$(THEOS_PROJECT_DIR)/captureapp -I$(THEOS_PROJECT_DIR)/googleapp -I$(THEOS_PROJECT_DIR)/googleapp/Translators -I$(THEOS_PROJECT_DIR)/base64 -DGOOGLE_APP=1
 # TubeReplacerCaptureApp_LDFLAGS = ../lib/libposixshim.a
 

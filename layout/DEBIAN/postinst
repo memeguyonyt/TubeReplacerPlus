@@ -1,4 +1,67 @@
 #!/bin/sh
 # apps that play the local stream over http need the ATS exception in their Info.plist (iOS 9+)
-[ -x /usr/bin/trc-ats ] && /usr/bin/trc-ats || true
+# (the tool is armv7 / arm64: on armv6 devices, which never need it, it cannot start; that is not an error)
+[ -x /usr/bin/trc-ats ] && ( /usr/bin/trc-ats ) >/dev/null 2>&1 || true
+
+# TubeRepair Local (the on-device server that converts videos for the classic YouTube app): iPhone OS 3 - iOS 4.x only.
+# Its launchd job is copied in place here, so on iOS 5 and newer nothing of it runs.
+TRL="/Library/Application Support/TubeRepairLocal"
+JOB=/Library/LaunchDaemons/dev.tuberepair.local.plist
+PREF=/Library/PreferenceLoader/Preferences/TubeRepairLocal.plist
+# iPhone OS 3.x - iOS 4.x: the system version, else the kernel (Darwin 10 = 3.x - 4.2; Darwin 11 = 4.3 and 5.x, told apart
+# by a framework that only iOS 5 has)
+MAJOR=$(sed -n '/ProductVersion/{n;s/.*<string>\([0-9]*\).*/\1/p;}' /System/Library/CoreServices/SystemVersion.plist 2>/dev/null)
+if [ -z "$MAJOR" ]; then
+  DARWIN=$(uname -r 2>/dev/null | cut -d. -f1)
+  if [ -n "$DARWIN" ] && [ "$DARWIN" -lt 11 ]; then MAJOR=4
+  elif [ "$DARWIN" = "11" ] && [ ! -d /System/Library/Frameworks/Twitter.framework ]; then MAJOR=4
+  else MAJOR=99; fi
+fi
+# TubeRepair Local's own Settings page is not used (its settings are under TubeReplacer+ > Video Conversion)
+rm -f "$PREF"
+if [ "$MAJOR" -lt 5 ] && [ -x /usr/bin/tuberepaird ]; then
+  D=/var/mobile/Library/TubeRepairLocal
+  LOG=$D/install.log
+  mkdir -p "$D"
+  chown -R mobile:mobile "$D" 2>/dev/null
+  # only the converter is used: videos straight from YouTube, HLS, nothing served to other devices
+  # (on first install; afterwards TubeReplacer+ keeps these four settings pinned when the YouTube app starts)
+  P=/var/mobile/Library/Preferences/dev.tuberepair.local.plist
+  if [ ! -f "$P" ]; then
+    cat > "$P" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>videoSource</key><string>direct</string>
+<key>playback</key><string>hls</string>
+<key>prefetch</key><false/>
+<key>allowLAN</key><false/>
+</dict></plist>
+PLIST
+    chown mobile:mobile "$P" 2>/dev/null; chmod 644 "$P"
+  fi
+  cp "$TRL/launchd-dev.tuberepair.local.plist" "$JOB" && chown root:wheel "$JOB" 2>/dev/null && chmod 644 "$JOB"
+  [ -x /usr/bin/ffmpeg ] || echo "TubeRepair Local: /usr/bin/ffmpeg is missing (package dev.spytaspund.ffmpeg); videos can't be converted until it's installed."
+  echo "TubeRepair Local: running self-test..."
+  /usr/bin/tuberepaird --diag > "$LOG" 2>&1
+  launchctl unload "$JOB" 2>/dev/null
+  killall tuberepaird 2>/dev/null
+  launchctl load -w "$JOB" >> "$LOG" 2>&1
+  sleep 4
+  if /usr/bin/tuberepaird --ping >> "$LOG" 2>&1; then
+    echo "TubeRepair Local: the server is running on port 4000."
+  else
+    /usr/bin/tuberepaird --daemon >> "$LOG" 2>&1
+    sleep 4
+    if /usr/bin/tuberepaird --ping >> "$LOG" 2>&1; then
+      echo "TubeRepair Local: running, but launchd refused the job, so it won't start again after a reboot. Details: $LOG"
+    else
+      echo "TubeRepair Local: the server did not start. Details: $LOG and $D/log.txt"
+    fi
+  fi
+  chown mobile:mobile "$LOG" 2>/dev/null
+else
+  # iOS 5 and newer: not used (left over from an earlier install on this device: removed)
+  if [ -f "$JOB" ] && grep -q tuberepaird "$JOB" 2>/dev/null; then launchctl unload "$JOB" 2>/dev/null; rm -f "$JOB"; fi
+fi
 exit 0

@@ -1,0 +1,6 @@
+TubeReplacer+ third-party notices
+
+- Mbed TLS 3.6.4 - Copyright The Mbed TLS Contributors. Apache License 2.0 (or GPL-2.0-or-later), see mbedtls-LICENSE.txt.
+  Used, as TubeX does, for the YouTube requests made the TubeX way.
+- Mozilla CA certificate bundle (cacert.pem, from curl.se/docs/caextract.html) - Mozilla Public License 2.0
+  (https://mozilla.org/MPL/2.0/).

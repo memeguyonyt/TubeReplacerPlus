@@ -1,0 +1,2 @@
+settings.quality.header = "Chất lượng video";
+settings.quality.notes = "Chất lượng của video có thể bị ghi đè hoặc ko khả dụng nếu như ko có tùy chọn về chất lượng nào khả dụng..\nĐiều này chỉ có ảnh hưởng đối với các luồng phát chất lượng cao (HQ).";

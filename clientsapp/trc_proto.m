@@ -333,6 +333,7 @@ __attribute__((constructor)) static void TRCInit(void) {
         });
         static NSMutableDictionary *last = nil;
         last = [[NSMutableDictionary alloc] init];
+        TRSetPlayerFinder(^NSDictionary *(NSString *vid) { return TRCFindPlayer(vid); });
         TRSetStreamResolver(^NSDictionary *(NSString *vid) {
             NSDate *prev; @synchronized (last) { prev = last[vid]; last[vid] = [NSDate date]; }
             if (prev && [[NSDate date] timeIntervalSinceDate:prev] > 5) TRCForgetPlayer(vid);   // a refresh after the link stopped working

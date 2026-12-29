@@ -109,9 +109,13 @@ static NSString *const kTRSpoofedAppVersion = @"20.45.5";
 %hook YTUpgradeWorker
 - (BOOL)isTimeForUpgradeCheck { return NO; }
 - (void)setForceCheck:(BOOL)f { %orig(NO); }
+- (void)startWorkWithCompletionBlock:(id)completion errorBlock:(id)errorBlock { NSLog(@"[TubeReplacer] upgrade: check skipped"); }
 %end
+%end
+%group VersionSpoof
 %hook YTVersionUtils
 + (NSString *)appVersion { return kTRSpoofedAppVersion; }
++ (NSString *)appVersionLong { return kTRSpoofedAppVersion; }
 %end
 %end
 
@@ -148,8 +152,17 @@ static BOOL TRYesIMP(id self, SEL _cmd) { return YES; }
         }
         if (!n) NSLog(@"[TubeReplacer] You tab: no switch found in this version");
     }
-    if (majorVersion() >= 18) {
-        %init(UpgradeBypass);
+    // 14+: the floaty bar miniplayer (the newer mini player above the tab bar), a client switch
+    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/dev.preloading.tubereplacer.preferences.plist"];
+    if (majorVersion() >= 14 && PreferencesBoolValue(prefs, @"FloatyMiniplayer", NO)) {
+        Method m = NSClassFromString(@"YTColdConfig") ? class_getInstanceMethod(NSClassFromString(@"YTColdConfig"), NSSelectorFromString(@"isFloatyBarIntegrationEnabled")) : NULL;
+        if (m) { method_setImplementation(m, (IMP)TRYesIMP); NSLog(@"[TubeReplacer] %d.x floaty bar miniplayer on", majorVersion()); }
+        else NSLog(@"[TubeReplacer] floaty bar miniplayer: no switch in this version");
+    }
+    // the upgrade prompt and check (every version that has them); the reported version only for 17+
+    if (NSClassFromString(@"YTUpgradeWorker") || NSClassFromString(@"YTUpgradeController")) %init(UpgradeBypass);
+    if (majorVersion() >= 17) {
+        %init(VersionSpoof);
         NSLog(@"[TubeReplacer] upgrade bypass on (app %@ reports %@)", version(), kTRSpoofedAppVersion);
     }
 }

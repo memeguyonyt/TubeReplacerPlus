@@ -69,27 +69,52 @@ void TRCacheCaptionTracks(NSString *videoID, NSArray *tracks) {
     @synchronized (TRCaptionCache()) { TRCaptionCache()[videoID] = clean; }
 }
 
-// captions.playerCaptionsTracklistRenderer.captionTracks for the apps that read the list from the player response
+static NSString *TRTextOfCaptionName(id n) {
+    if ([n isKindOfClass:[NSString class]]) return n;
+    if (![n isKindOfClass:[NSDictionary class]]) return nil;
+    if ([n[@"simpleText"] isKindOfClass:[NSString class]] && [n[@"simpleText"] length]) return n[@"simpleText"];
+    NSArray *runs = n[@"runs"];
+    if ([runs isKindOfClass:[NSArray class]] && [runs count] && [runs[0] isKindOfClass:[NSDictionary class]]) return runs[0][@"text"];
+    return nil;
+}
+// captions.playerCaptionsTracklistRenderer.captionTracks for the apps that read the list from the player response:
+// the player's own entries (name, kind, rtl, ...) in its order, each with the link of the cached track of the same
+// language and kind (the cache can come from another client's answer, listing other tracks or in another order)
 NSArray *TRCaptionTrackJSON(NSString *videoID, NSArray *origTracks) {
     NSArray *tracks; @synchronized (TRCaptionCache()) { tracks = [[TRCaptionCache()[videoID] copy] autorelease]; }
-    // the player's own entries (name, kind, rtl, ...) with only the URL swapped; the cache skipped entries without a URL
     NSMutableArray *orig = [NSMutableArray array];
     for (id o in origTracks) if ([o isKindOfClass:[NSDictionary class]] && [o[@"baseUrl"] length]) [orig addObject:o];
-    BOOL same = [orig count] == [tracks count];
     NSMutableArray *out = [NSMutableArray array];
+    NSUInteger matched = 0;
+    if ([orig count]) {
+        for (NSDictionary *o in orig) {
+            NSString *vss = [o[@"vssId"] isKindOfClass:[NSString class]] ? o[@"vssId"] : @"";
+            NSString *lang = [o[@"languageCode"] isKindOfClass:[NSString class]] ? o[@"languageCode"] : @"";
+            BOOL asr = [vss hasPrefix:@"a."] || [[o[@"kind"] description] isEqualToString:@"asr"];
+            NSDictionary *hit = nil;
+            if ([vss length]) for (NSDictionary *t in tracks) if ([t[@"vss"] length] && [t[@"vss"] isEqual:vss]) { hit = t; break; }
+            if (!hit) for (NSDictionary *t in tracks) if ([[t[@"vss"] description] hasPrefix:@"a."] == asr && [t[@"lang"] isEqual:lang]) { hit = t; break; }
+            NSMutableDictionary *m = [[o mutableCopy] autorelease];
+            if (hit) { m[@"baseUrl"] = hit[@"url"]; matched++; }
+            else {
+                NSString *u = o[@"baseUrl"];
+                if ([u hasPrefix:@"/"]) u = [@"https://www.youtube.com" stringByAppendingString:u];
+                m[@"baseUrl"] = TRCaptionProtoURL(videoID, lang, u);
+            }
+            // the name both ways: 10.x's picker reads it as runs (with only simpleText its rows were blank)
+            NSString *nm = TRTextOfCaptionName(o[@"name"]);
+            if (![nm length]) nm = [hit[@"name"] isKindOfClass:[NSString class]] ? hit[@"name"] : @"";
+            if ([nm length]) m[@"name"] = @{ @"simpleText": nm, @"runs": @[ @{ @"text": nm } ] };
+            [out addObject:m];
+        }
+        NSLog(@"[TubeReplacer] captions: %lu of %lu track(s) matched by language", (unsigned long)matched, (unsigned long)[orig count]);
+        return out;
+    }
     for (NSUInteger i = 0; i < [tracks count]; i++) {
         NSDictionary *t = tracks[i];
-        if (same) {
-            NSMutableDictionary *m = [[orig[i] mutableCopy] autorelease];
-            m[@"baseUrl"] = t[@"url"];
-            // the name both ways: 10.x's picker reads it as runs (with only simpleText its rows were blank)
-            if ([t[@"name"] isKindOfClass:[NSString class]] && [t[@"name"] length]) m[@"name"] = @{ @"simpleText": t[@"name"], @"runs": @[ @{ @"text": t[@"name"] } ] };
-            [out addObject:m];
-        } else {
-            NSString *nm = [t[@"name"] isKindOfClass:[NSString class]] ? t[@"name"] : @"";
-            [out addObject:@{ @"baseUrl": t[@"url"], @"name": @{ @"simpleText": nm, @"runs": @[ @{ @"text": nm } ] }, @"vssId": [t[@"vss"] length] ? t[@"vss"] : [@"." stringByAppendingString:t[@"lang"]],
-                              @"languageCode": t[@"lang"] }];
-        }
+        NSString *nm = [t[@"name"] isKindOfClass:[NSString class]] ? t[@"name"] : @"";
+        [out addObject:@{ @"baseUrl": t[@"url"], @"name": @{ @"simpleText": nm, @"runs": @[ @{ @"text": nm } ] }, @"vssId": [t[@"vss"] length] ? t[@"vss"] : [@"." stringByAppendingString:t[@"lang"]],
+                          @"languageCode": t[@"lang"] }];
     }
     return out;
 }
@@ -217,6 +242,8 @@ static id TRFixFormat3Request(id req) {
 }
 
 
+extern NSArray *TRTXCaptionTrackURLs(NSString *videoID, NSString *lang, BOOL asr);
+#import "common/tls/TRTLS.h"
 static NSString *TRQueryValue(NSURL *url, NSString *key) {
     for (NSString *kv in [[url query] componentsSeparatedByString:@"&"]) {
         NSRange r = [kv rangeOfString:@"="];
@@ -231,16 +258,38 @@ static void TRCaptionXMLForURL(NSURL *url, void (^cb)(NSString *xml)) {
     NSString *vid = TRQueryValue(url, @"v"), *orig = TRQueryValue(url, @"u");
     NSLog(@"[TubeReplacer] captions: file requested for %@", vid);
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        // 1. the track's own file, asked for as format 3 (works for some videos / networks)
+        // 1. the track's own file, asked for as format 3 (works for some videos / networks), through the own TLS
         NSString *body = nil;
-        if ([orig length] && ![orig hasSuffix:@"tr=1"]) {
-            NSString *u2 = [orig rangeOfString:@"fmt="].location == NSNotFound ? [orig stringByAppendingString:@"&fmt=srv3"] : orig;
+        NSString *(^fetch)(NSString *) = ^NSString *(NSString *u) {
+            NSString *u2 = [u rangeOfString:@"fmt="].location == NSNotFound ? [u stringByAppendingString:@"&fmt=srv3"] : u;
             NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:u2]];
-            NSHTTPURLResponse *resp = nil;
-            NSData *d = [NSURLConnection sendSynchronousRequest:r returningResponse:&resp error:nil];
+            [r setValue:@"com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)" forHTTPHeaderField:@"User-Agent"];
+            NSInteger code = 0;
+            NSData *d = TRTLSSendRequest(r, &code);
             NSString *t = d ? [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] autorelease] : nil;
-            NSLog(@"[TubeReplacer] captions: track file http=%ld %lu byte(s)", (long)[resp statusCode], (unsigned long)[d length]);
+            return [NSString stringWithFormat:@"%ld|%@", (long)code, t ?: @""];
+        };
+        if ([orig length] && ![orig hasSuffix:@"tr=1"]) {
+            NSString *res = fetch(orig);
+            NSRange bar = [res rangeOfString:@"|"];
+            NSString *t = [res substringFromIndex:NSMaxRange(bar)];
+            NSLog(@"[TubeReplacer] captions: track file http=%@ %lu byte(s)", [res substringToIndex:bar.location], (unsigned long)[t length]);
             if ([t rangeOfString:@"<timedtext"].location != NSNotFound) body = t;
+            // 2. the same track (language and kind) as another client lists it: its link loads when this one doesn't
+            if (![body length]) {
+                NSURL *ou = [NSURL URLWithString:orig];
+                NSString *lang = TRQueryValue(ou, @"lang"), *kind = TRQueryValue(ou, @"kind");
+                NSArray *others = TRTXCaptionTrackURLs(vid, lang, [kind isEqualToString:@"asr"]);
+                for (NSString *u in others) {
+                    if ([u isEqualToString:orig]) continue;
+                    NSString *r2 = fetch(u);
+                    NSRange b2 = [r2 rangeOfString:@"|"];
+                    NSString *t2 = [r2 substringFromIndex:NSMaxRange(b2)];
+                    NSLog(@"[TubeReplacer] captions: %@ (%@) through another client's link http=%@ %lu byte(s)", lang ?: @"?", kind ?: @"-", [r2 substringToIndex:b2.location], (unsigned long)[t2 length]);
+                    if ([t2 rangeOfString:@"<timedtext"].location != NSNotFound) { body = t2; break; }
+                }
+                if (![others count]) NSLog(@"[TubeReplacer] captions: no other client lists %@ (%@)", lang ?: @"?", kind ?: @"-");
+            }
         }
         if ([body length]) { cb(body); return; }
         // 2. the web transcript

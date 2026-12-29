@@ -13,6 +13,21 @@
 #import <objc/runtime.h>
 #include <math.h>
 #include <errno.h>
+#ifdef TR_HAVE_TLS
+#import "common/tls/TRTLS.h"
+// a response for an answer that came through the tweak's own TLS (NSHTTPURLResponse has no public initializer before iOS 5)
+@interface TRTLSHTTPResponse : NSHTTPURLResponse { NSInteger _trStatus; NSDictionary *_trHeaders; }
+@end
+@implementation TRTLSHTTPResponse
+- (id)initWithURL:(NSURL *)u status:(NSInteger)st headers:(NSDictionary *)h {
+    if ((self = [super initWithURL:u MIMEType:[h[@"content-type"] description] ?: @"application/octet-stream" expectedContentLength:-1 textEncodingName:nil])) { _trStatus = st; _trHeaders = [h copy]; }
+    return self;
+}
+- (NSInteger)statusCode { return _trStatus; }
+- (NSDictionary *)allHeaderFields { return _trHeaders; }
+- (void)dealloc { [_trHeaders release]; [super dealloc]; }
+@end
+#endif
 
 #pragma mark - JSON
 
@@ -357,18 +372,33 @@ static void TRAddClassIfMissing(Class cls, SEL sel, IMP imp, const char *types) 
 // +[NSURLConnection sendAsynchronousRequest:queue:completionHandler:]
 static void TRSendAsync(id self, SEL _cmd, NSURLRequest *request, NSOperationQueue *queue, void (^handler)(NSURLResponse *, NSData *, NSError *)) {
     NSURLRequest *req = [request copy];
-    NSOperationQueue *q = [(queue ?: [NSOperationQueue mainQueue]) retain];
-    void (^h)(NSURLResponse *, NSData *, NSError *) = [handler copy];
+    // no queue, or the main one (iOS 3 has no +mainQueue and no operation blocks): the handler runs on the main thread
+    BOOL toMain = !queue || ![NSOperationQueue respondsToSelector:@selector(mainQueue)] || queue == [NSOperationQueue mainQueue]
+                  || ![queue respondsToSelector:@selector(addOperationWithBlock:)];
+    NSOperationQueue *q = [queue retain];
+    void (^h)(NSURLResponse *, NSData *, NSError *) = handler ? Block_copy(handler) : nil;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         NSURLResponse *resp = nil; NSError *err = nil;
-        NSData *data = [NSURLConnection sendSynchronousRequest:req returningResponse:&resp error:&err];
+        NSData *data = nil;
+#ifdef TR_HAVE_TLS
+        // iOS 3 / 4 reach Google only with TLS 1.0: through the tweak's own TLS when it works
+        if (TRTLSAvailable() && [[[[req URL] scheme] lowercaseString] isEqualToString:@"https"]) {
+            NSInteger st = 0; NSDictionary *rh = nil; NSString *te = nil;
+            data = TRTLSRequest([req HTTPMethod] ?: @"GET", [req URL], [req allHTTPHeaderFields], [req HTTPBody], [req timeoutInterval] > 0 ? [req timeoutInterval] : 30, &st, &rh, &te);
+            if (data) resp = [[[TRTLSHTTPResponse alloc] initWithURL:[req URL] status:st headers:rh] autorelease];
+        }
+#endif
+        if (!data) data = [NSURLConnection sendSynchronousRequest:req returningResponse:&resp error:&err];
         [resp retain]; [data retain]; [err retain];
-        [q addOperationWithBlock:^{
+        void (^fin)(void) = ^{
             if (h) h(resp, data, err);
             [resp release]; [data release]; [err release];
-            [h release]; [q release]; [req release];
-        }];
+            if (h) Block_release(h);
+            [q release]; [req release];
+        };
+        if (toMain) dispatch_async(dispatch_get_main_queue(), fin);
+        else [q addOperationWithBlock:fin];
         [pool drain];
     });
 }

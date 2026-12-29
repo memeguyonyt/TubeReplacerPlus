@@ -37,3 +37,7 @@ NSString *TRStreamRouteURLForHeight(NSString *vid, int height);
 // user agent its stream links want
 NSDictionary *TRBotCheckPlayer(NSString *vid, NSString **ua);
 NSDictionary *TRBotCheckPlayerWith(NSString *vid, int client, NSString **ua);
+// Playable answers the tweak's own player requests got (kept 4 hours): the local HD stream uses them before asking again.
+// The finder (blocking) is asked for one when none is kept; it should call TRMuxRememberPlayer itself.
+void TRMuxRememberPlayer(NSString *vid, NSDictionary *json, NSString *ua);
+void TRSetPlayerFinder(NSDictionary *(^finder)(NSString *vid));

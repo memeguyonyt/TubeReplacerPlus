@@ -1,0 +1,9 @@
+#!/bin/sh
+# TubeRepair Local's launchd job and settings page were copied in by postinst (iPhone OS 3 - iOS 4.x): take them away again
+JOB=/Library/LaunchDaemons/dev.tuberepair.local.plist
+if [ -f "$JOB" ]; then launchctl unload "$JOB" 2>/dev/null; fi
+killall tuberepaird 2>/dev/null
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  rm -f "$JOB" /Library/PreferenceLoader/Preferences/TubeRepairLocal.plist
+fi
+exit 0
